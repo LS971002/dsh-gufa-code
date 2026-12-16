@@ -41,6 +41,31 @@ dsh plugin add dsh-gufa-code
 
 要求：DeepSeek Harness **0.3.0-rc.2** 及以上（0.3.x）；支持桌面端与浏览器里的 `dsh web`。
 
+## Fork 分支与上游同步（本仓库）
+
+本仓库 fork 自 [liujiangnanchenjbguo/dsh-gufa-code](https://github.com/liujiangnanchenjbguo/dsh-gufa-code)。
+为了避免同步上游时覆盖个人修改，本仓库固定使用两个长期分支：
+
+- **`main`**：只做上游官方 `main` 的镜像，**不要直接提交**。Fork 的 `main` 也只跟随上游快进。
+- **`custom`**：本仓库自己的长期开发分支，所有个人修改都提交到这里。
+
+日常开发和同步：
+
+```sh
+git switch custom   # 平时只在这个分支工作；首次切换后保持即可
+# 开发、测试、提交...
+git push origin custom
+
+# 原作者更新后：
+npm run sync:upstream
+```
+
+`npm run sync:upstream` 会自动：拉取 `upstream` → 本地 `main` 快进到 `upstream/main` 并推送 Fork 的 `main` → 切到 `custom` 合并 `main` → 无冲突时推送 `origin/custom`。
+如果合并冲突，脚本会停在 `custom` 分支，按提示解决冲突、提交并推送即可；`main` 始终不含个人改动。
+`--no-push` 可只看本地同步结果，例如：`npm run sync:upstream -- --no-push`。
+
+完整操作说明（包括冲突处理和误提交恢复）见 [docs/FORK-WORKFLOW.md](docs/FORK-WORKFLOW.md)。
+
 ## 功能
 
 ### 入口与工作区
