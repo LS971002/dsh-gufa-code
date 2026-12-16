@@ -436,7 +436,6 @@ function GufaTerminalView(props) {
   const fitRef = useRef(null)
   const openerRef = useRef(null)
   const channelRef = useRef(null)
-  const ticketRef = useRef(null)
   const activeRef = useRef(props.active === true)
   const themeRef = useRef(props.theme)
   const palette = gufaTermPalette(props)
@@ -480,8 +479,7 @@ function GufaTerminalView(props) {
     let mode = fallbackMode ? 'fallback' : 'xterm'
     let term = null
     let fit = null
-    let streamAbort = null
-    let streamEnded = false
+    let socket = null
     let inputChain = Promise.resolve()
     let retryTimer = null
     let openFrame = 0
@@ -520,6 +518,21 @@ function GufaTerminalView(props) {
       if (typeof cols !== 'number' || typeof rows !== 'number') return
       const body = { root: root === null ? '' : root, id: terminalId, cols, rows }
       inputChain = inputChain.then(() => G.api('terminal.resize', body)).catch(() => {})
+    }
+
+    const closeSocket = () => {
+      if (socket === null) return
+      const current = socket
+      socket = null
+      try {
+        current.onopen = null
+        current.onmessage = null
+        current.onerror = null
+        current.onclose = null
+        current.close()
+      } catch {
+        /* ignore */
+      }
     }
 
     const writeTerm = (data) => {
@@ -631,13 +644,7 @@ function GufaTerminalView(props) {
           }
         }
         props.onExit(terminalId, code)
-        if (streamAbort !== null) {
-          try {
-            streamAbort()
-          } catch {
-            /* ignore */
-          }
-        }
+        closeSocket()
         return
       }
       if (value.type === 'error') {
@@ -654,11 +661,12 @@ function GufaTerminalView(props) {
           }
         }
         props.onExit(terminalId, null)
+        closeSocket()
       }
     }
 
     const scheduleReconnect = () => {
-      if (disposed || settled || fatal || streamEnded) return
+      if (disposed || settled || fatal) return
       attempts += 1
       if (attempts > 8) {
         writeNoticeLine(t('common.error'))
@@ -671,11 +679,10 @@ function GufaTerminalView(props) {
       }, delay)
     }
 
-    /* ── 传输：直连真实 Host 端口的 SSE（带票据）──────────────────────────
-     * 桌面壳页面源是 dsh-app://app：
-     *  - 相对路径 fetch 会走自定义协议，响应只能整体缓冲 → 不适合流；
-     *  - 直连 ws:// 时 Chromium 上行可发、下行帧不达；
-     * 于是输出用「真实 Host 基址 + 票据」的 SSE，输入/尺寸仍走相对路径 POST。 */
+    /* ── 传输：Host WebSocket（/gufa-code/ws）──────────────────────────────
+     * 桌面壳页面源是 dsh-app://app，不能直连跨源 Host SSE：DSH 0.3 的来源检查会拒绝。
+     * DSH Desktop 会为 ws://127.0.0.1 注入 Host Cookie 并改写 Origin，DSH 自身的
+     * API 流也走同一通道；输出/退出/回放走 WebSocket，输入/尺寸继续走相对路径 HTTP。 */
     const handleStreamEvent = (event) => {
       if (disposed) return
       if (event === null || typeof event !== 'object') return
@@ -684,7 +691,7 @@ function GufaTerminalView(props) {
         gufaTermDebug('terminal-io', `event#${loggedRawMessages} type=${event.type}`)
       }
       handleValue(event)
-      if (event.type === 'ready') {
+      if (event.type === 'ready' || event.type === 'hello' || event.type === 'hello2') {
         attempts = 0
         setConnected(true)
         fitNow()
@@ -699,96 +706,61 @@ function GufaTerminalView(props) {
       }
     }
 
-    const openStream = (ticket, since) => {
-      if (disposed) return
-      let base = location.href
-      try {
-        base = typeof G.serverBase === 'function' ? G.serverBase() : location.href
-        const url = new URL('gufa-code/terminal-stream', base)
-        url.searchParams.set('ticket', ticket)
-        url.searchParams.set('root', root === null ? '' : root)
-        url.searchParams.set('id', terminalId)
-        if (since !== undefined) url.searchParams.set('since', String(since))
-        const controller = new AbortController()
-        streamAbort = () => controller.abort()
-        gufaTermDebug('terminal-stream', `open ${url.origin} since=${since === undefined ? 'none' : since}`)
-        void (async () => {
-          try {
-            const response = await fetch(url.href, { method: 'GET', mode: 'cors', signal: controller.signal })
-            if (!response.ok || response.body === null) {
-              gufaTermDebug('terminal-stream', `http ${response.status}`)
-              if (!controller.signal.aborted) {
-                setConnected(false)
-                scheduleReconnect()
-              }
-              return
-            }
-            const reader = response.body.getReader()
-            const decoder = new TextDecoder()
-            let buffer = ''
-            for (;;) {
-              const { value, done } = await reader.read()
-              if (done) break
-              buffer += decoder.decode(value, { stream: true })
-              let index
-              while ((index = buffer.indexOf('\n\n')) >= 0) {
-                const chunk = buffer.slice(0, index)
-                buffer = buffer.slice(index + 2)
-                for (const line of chunk.split('\n')) {
-                  if (!line.startsWith('data: ')) continue
-                  let event
-                  try {
-                    event = JSON.parse(line.slice(6))
-                  } catch {
-                    continue
-                  }
-                  handleStreamEvent(event)
-                }
-              }
-            }
-            if (!controller.signal.aborted) {
-              setConnected(false)
-              scheduleReconnect()
-            }
-          } catch (error) {
-            if (controller.signal.aborted) return
-            gufaTermDebug('terminal-stream', `failed ${G.errorText(error)}`)
-            setConnected(false)
-            scheduleReconnect()
-          }
-        })()
-      } catch (error) {
-        gufaTermDebug('terminal-stream', `url-failed ${G.errorText(error)}`)
-        scheduleReconnect()
-      }
-    }
-
     const startStream = () => {
       if (disposed) return
-      if (streamAbort !== null) {
+      closeSocket()
+      const since = receivedBytes > 0 ? receivedBytes : undefined
+      const query = `?channel=terminal&root=${encodeURIComponent(root === null ? '' : root)}&id=${encodeURIComponent(terminalId)}${since === undefined ? '' : `&since=${since}`}`
+      let target
+      try {
+        target = G.wsUrl(query)
+      } catch (error) {
+        gufaTermDebug('terminal-ws', `url-failed ${G.errorText(error)}`)
+        scheduleReconnect()
+        return
+      }
+      let next
+      try {
+        next = new WebSocket(target)
+      } catch (error) {
+        gufaTermDebug('terminal-ws', `open-failed ${G.errorText(error)}`)
+        scheduleReconnect()
+        return
+      }
+      socket = next
+      next.onopen = () => {
+        if (disposed || socket !== next) return
+        attempts = 0
+        setConnected(true)
+        fitNow()
+        if (term !== null) postResize(term.cols, term.rows)
+      }
+      next.onmessage = (event) => {
+        if (disposed || socket !== next) return
+        let value
         try {
-          streamAbort()
+          value = JSON.parse(typeof event.data === 'string' ? event.data : '')
+        } catch {
+          return
+        }
+        handleStreamEvent(value)
+      }
+      next.onerror = () => {
+        if (disposed || socket !== next) return
+        gufaTermDebug('terminal-ws', 'socket-error')
+        try {
+          next.close()
         } catch {
           /* ignore */
         }
-        streamAbort = null
       }
-      streamEnded = false
-      const since = receivedBytes > 0 ? receivedBytes : undefined
-      G.api('terminal.wsTicket', {})
-        .then((value) => {
-          if (disposed) return
-          const ticket = value !== null && value !== undefined && typeof value.ticket === 'string' ? value.ticket : ''
-          if (ticket === '') {
-            scheduleReconnect()
-            return
-          }
-          openStream(ticket, since)
-        })
-        .catch((error) => {
-          gufaTermDebug('terminal-stream', `ticket-failed ${G.errorText(error)}`)
-          scheduleReconnect()
-        })
+      next.onclose = () => {
+        if (socket !== next) return
+        socket = null
+        if (disposed) return
+        setConnected(false)
+        if (!settled && !fatal) scheduleReconnect()
+      }
     }
 
     /* xterm 容器可能因为父面板隐藏而暂时 0 尺寸：等布局可用后再 open。 */
@@ -985,14 +957,7 @@ function GufaTerminalView(props) {
           /* ignore */
         }
       }
-      if (streamAbort !== null) {
-        try {
-          streamAbort()
-        } catch {
-          /* ignore */
-        }
-        streamAbort = null
-      }
+      closeSocket()
       try {
         offClearRequest()
       } catch {

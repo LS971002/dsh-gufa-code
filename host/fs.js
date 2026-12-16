@@ -19,6 +19,22 @@ const TEXT_LIMIT = 4 * 1024 * 1024
 const runCommand = promisify(execFile)
 const LIST_LIMIT = 4000
 
+/**
+ * 移动文件或目录。
+ * 同一磁盘内使用原子 rename；跨磁盘（Windows 的 C:/D: 等）rename 会抛 EXDEV，
+ * 此时复制完整内容后再删除源，保证软删除/撤销和资源管理器移动可用。
+ */
+async function movePath(source, target) {
+  try {
+    await rename(source, target)
+    return
+  } catch (error) {
+    if (error === null || typeof error !== 'object' || error.code !== 'EXDEV') throw error
+  }
+  await cp(source, target, { recursive: true, force: false, errorOnExist: true, preserveTimestamps: true })
+  await rm(source, { recursive: true, force: false })
+}
+
 /** 扩展名 → Monaco language id（与 VS Code 常用映射一致）。 */
 export const LANG_BY_EXT = {
   js: 'javascript', jsx: 'javascript', mjs: 'javascript', cjs: 'javascript', es6: 'javascript',
@@ -1210,7 +1226,7 @@ export function register(router, env) {
     const id = randomUUID()
     const trashDir = join(tmpdir(), 'gufa-code-trash')
     await mkdir(trashDir, { recursive: true })
-    await rename(absolute, join(trashDir, id))
+    await movePath(absolute, join(trashDir, id))
     return { id, path: relativePath(root, absolute), kind: info.isDirectory() ? 'dir' : 'file' }
   })
 
@@ -1223,7 +1239,7 @@ export function register(router, env) {
     const target = await resolveProjectPath(root, body.path, { create: true })
     const exists = await access(target).then(() => true, () => false)
     if (exists) throw new ApiError('target-exists', '原位置已存在同名文件，无法撤销', 409)
-    await rename(source, target)
+    await movePath(source, target)
     return { ok: true, path: relativePath(root, target) }
   })
 

@@ -370,7 +370,8 @@ G.MoreMenuEntry = function MoreMenuEntry(props) {
 }
 
 const GUFA_PLUGIN = {
-  inject: [],
+  /* DSH 0.3 起 uiSession.sessionStatus 是独立子服务；未声明这两个依赖时 Cordis 会拒绝读取。 */
+  inject: ['uiSession', 'uiSession.sessionStatus'],
   apply(ctx) {
     G.ctx = ctx
 

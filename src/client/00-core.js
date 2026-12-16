@@ -1756,9 +1756,13 @@ html[data-platform=darwin][data-fullscreen] .gufa-titlebar{height:44px;padding-l
   border-bottom:1px solid var(--gufa-border);background:var(--gufa-layer);scrollbar-width:none}
 .gufa-tabs::-webkit-scrollbar{display:none}
 .gufa-tab{display:flex;align-items:center;gap:7px;padding:0 8px 0 12px;border:0;border-right:1px solid var(--gufa-border);
-  background:transparent;color:var(--gufa-text-dim);cursor:pointer;font-size:12px;white-space:nowrap;max-width:220px;flex:0 0 auto}
+  background:transparent;color:var(--gufa-text-dim);cursor:pointer;font-size:12px;white-space:nowrap;max-width:220px;flex:0 0 auto;position:relative}
 .gufa-tab:hover{background:var(--gufa-hover)}
 .gufa-tab[data-active]{background:var(--gufa-bg);color:var(--gufa-text);box-shadow:inset 0 2px 0 var(--gufa-accent)}
+.gufa-tab[data-tab-drop="before"]::before,.gufa-tab[data-tab-drop="after"]::after{content:"";position:absolute;top:0;bottom:0;width:2px;
+  background:var(--gufa-accent);pointer-events:none}
+.gufa-tab[data-tab-drop="before"]::before{left:-1px}
+.gufa-tab[data-tab-drop="after"]::after{right:-1px}
 .gufa-tab-name{overflow:hidden;text-overflow:ellipsis}
 /* VS Code 式「临时打开/预览」标签：斜体；双击/编辑后转正体 */
 .gufa-tab[data-preview] .gufa-tab-name{font-style:italic}

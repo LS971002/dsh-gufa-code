@@ -690,7 +690,7 @@ export function register(router, env) {
   /* ── 桌面壳（dsh-app://）专用的终端 WS 通道 ─────────────────────────────
    * 桌面壳的页面源是 dsh-app://app，直接连 ws://127.0.0.1:PORT 时 Host/Origin 围栏
    * 会拒绝（Origin 不是 http 同源）。这里注册一条独立升级路由，用「已鉴权 HTTP API
-   * 签发的短期票据」认证；没有票据时仍回退到 Harness 的标准鉴权。 */
+   * 签发的短期票据」认证；没有票据时仍由 WebServer 的 required 准入做标准鉴权。 */
   const tickets = new Map()
   const issueTicket = () => {
     const now = Date.now()
@@ -821,7 +821,13 @@ export function register(router, env) {
     const installSse = (attempt = 0) => {
       if (disposed) return
       try {
-        disposeSseRoute = webServer.register({ kind: 'exact', path: '/gufa-code/terminal-stream', handler: sseHandler })
+        disposeSseRoute = webServer.register({
+          kind: 'exact',
+          path: '/gufa-code/terminal-stream',
+          /* 跨源桌面壳不能依赖 Cookie，改用已鉴权 API 签发的短期票据。 */
+          auth: 'anonymous',
+          handler: sseHandler,
+        })
         debugLog('sse2-route-installed')
       } catch (error) {
         if (attempt < 30) {
@@ -855,6 +861,8 @@ export function register(router, env) {
         wss = new WebSocketServer({ noServer: true, perMessageDeflate: false })
         disposeRoute = webServer.registerUpgrade({
           path: '/gufa-code/ws-terminal',
+          /* 带票据时匿名准入由 handler 校验票据；无票据时走 WebServer 标准鉴权。 */
+          auth: (request) => request.url.searchParams.has('ticket') ? 'anonymous' : 'required',
           handler: (req, socket, head) => {
             if (disposed) {
               socket.destroy()
@@ -868,16 +876,8 @@ export function register(router, env) {
               return
             }
             const ticket = url.searchParams.get('ticket') ?? ''
-            let authorized = ticketValid(ticket)
-            if (!authorized) {
-              try {
-                authorized = env.ctx.connection.requestRejection(req) === undefined
-              } catch {
-                authorized = false
-              }
-              debugLog('terminal-ws', 'ticket-miss', 'cookie-auth=', authorized, 'host=', req.headers.host, 'origin=', req.headers.origin, 'sfs=', req.headers['sec-fetch-site'])
-            }
-            if (!authorized) {
+            if (ticket !== '' && !ticketValid(ticket)) {
+              debugLog('terminal-ws', 'ticket-invalid', 'host=', req.headers.host, 'origin=', req.headers.origin, 'sfs=', req.headers['sec-fetch-site'])
               socket.destroy()
               return
             }

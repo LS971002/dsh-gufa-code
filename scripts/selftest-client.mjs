@@ -30,11 +30,13 @@ function check(name, condition, detail) {
 /* ── 假 React ─────────────────────────────────────────────────────────── */
 const Fragment = Symbol('Fragment')
 const createElement = (type, props, ...children) => ({ type, props: props ?? {}, children })
+let captureEffects = false
+const capturedEffects = []
 const React = {
   Fragment,
   createElement,
   useState: (initial) => [typeof initial === 'function' ? initial() : initial, () => {}],
-  useEffect: () => {},
+  useEffect: (fn) => { if (captureEffects) capturedEffects.push(fn) },
   useLayoutEffect: () => {},
   useRef: (value) => ({ current: value }),
   useMemo: (factory) => factory(),
@@ -97,6 +99,9 @@ const plugin = definition.factory((name) => {
   throw new Error(requireError)
 })
 check('factory returned a plugin', plugin !== undefined && typeof plugin.apply === 'function', String(plugin))
+const injectedByPlugin = new Set(Array.isArray(plugin.inject) ? plugin.inject : [])
+check('client plugin injects uiSession', injectedByPlugin.has('uiSession'), JSON.stringify([...injectedByPlugin]))
+check('client plugin injects uiSession.sessionStatus', injectedByPlugin.has('uiSession.sessionStatus'), JSON.stringify([...injectedByPlugin]))
 
 /* ── 假 Cordis ctx + slots ────────────────────────────────────────────── */
 const registrations = []
@@ -123,12 +128,31 @@ const localeApi = {
     return () => {}
   },
 }
+let sessionStatusSubscriptions = 0
+const sessionStatusSource = {
+  getSnapshot: () => new Map([
+    ['session-1', { running: true, pendingInteraction: undefined, completionUnread: false, completionFailed: false }],
+  ]),
+  subscribe: () => {
+    sessionStatusSubscriptions += 1
+    return () => { sessionStatusSubscriptions -= 1 }
+  },
+}
+const uiSession = {
+  get sessionStatus() {
+    if (!injectedByPlugin.has('uiSession.sessionStatus')) {
+      throw new Error('cannot get property "uiSession.sessionStatus" without inject')
+    }
+    return sessionStatusSource
+  },
+}
 const effects = []
 const ctx = {
   get(name) {
     if (name === 'locale') return localeApi
     if (name === 'slots') return slotApi
     if (name === 'layout') return { selectPanel() {} }
+    if (name === 'uiSession') return uiSession
     if (name === 'uiWorkspace') return { pickDirectory: async () => null }
     return undefined
   },
@@ -176,7 +200,88 @@ check('debug handle exposes G', G !== undefined && typeof G === 'object')
 check('workspace menu injector exposed', typeof G.installWorkspaceMenuEntry === 'function')
 check('GufaApp is a component function', typeof mainPanel.component === 'function')
 
+const sourceExplorer = readFileSync(join(root, 'src', 'client', '50-panels.js'), 'utf8')
+const sourceApp = readFileSync(join(root, 'src', 'client', '90-app.js'), 'utf8')
+const sourceDragRef = readFileSync(join(root, 'src', 'client', '58b-drag-ref.js'), 'utf8')
+check('Explorer drag payload includes entry kinds', sourceExplorer.includes('entries: dragEntries'))
+check('editor area wires Explorer file drop', sourceApp.includes('GUFA_EXPLORER_MOVE_TYPE') && sourceApp.includes('onDrop'))
+check('editor tabs are draggable', sourceApp.includes('GUFA_TAB_DRAG_TYPE') && sourceApp.includes('draggable: true'))
+check('drag-ref bridge yields editor drops to editor handler', sourceDragRef.includes('closest(".gufa-editor-area")'))
+
 if (G !== undefined) {
+  /* F2 重命名：直接调用资源管理器根节点键盘处理，验证选中文件与 Enter 兼容。 */
+  {
+    let renamedPath = ''
+    let f2Prevented = false
+    let enterRenamedPath = ''
+    const explorerProps = {
+      root: '/tmp/gufa-smoke',
+      activePath: 'src/app.ts',
+      refreshToken: 0,
+      gitStatuses: {},
+      onOpenFile() {},
+      onNewFile() {},
+      onNewFolder() {},
+      onDelete() {},
+    }
+    const explorer = G.Explorer({ ...explorerProps, onRename: (path) => { renamedPath = path } })
+    const onExplorerKeyDown = explorer?.props?.onKeyDown
+    check('Explorer exposes keydown handler', typeof onExplorerKeyDown === 'function')
+    if (typeof onExplorerKeyDown === 'function') {
+      onExplorerKeyDown({
+        key: 'F2',
+        preventDefault() { f2Prevented = true },
+        metaKey: false,
+        ctrlKey: false,
+        altKey: false,
+        shiftKey: false,
+      })
+    }
+    check('F2 starts rename for selected Explorer file', renamedPath === 'src/app.ts' && f2Prevented === true, `renamed=${renamedPath} prevented=${f2Prevented}`)
+    const explorerEnter = G.Explorer({ ...explorerProps, onRename: (path) => { enterRenamedPath = path } })
+    explorerEnter?.props?.onKeyDown?.({
+      key: 'Enter',
+      preventDefault() {},
+      metaKey: false,
+      ctrlKey: false,
+      altKey: false,
+      shiftKey: false,
+    })
+    check('Enter rename behavior remains intact', enterRenamedPath === 'src/app.ts', enterRenamedPath)
+  }
+
+  /* 标签页重排：纯函数保证从左到右、从右到左、目标前后与非法输入都稳定。 */
+  {
+    const sampleTabs = [{ path: 'a' }, { path: 'b' }, { path: 'c' }, { path: 'd' }]
+    const reorderTabs = G.reorderTabs
+    check('reorderTabs helper exposed', typeof reorderTabs === 'function')
+    if (typeof reorderTabs === 'function') {
+      check('reorderTabs moves right after target', reorderTabs(sampleTabs, 'a', 'c', true)?.map((tab) => tab.path).join(',') === 'b,c,a,d')
+      check('reorderTabs moves left before target', reorderTabs(sampleTabs, 'd', 'b', false)?.map((tab) => tab.path).join(',') === 'a,d,b,c')
+      check('reorderTabs same path is no-op', reorderTabs(sampleTabs, 'b', 'b', false) === sampleTabs)
+      check('reorderTabs unknown path is no-op', reorderTabs(sampleTabs, 'missing', 'a', false) === sampleTabs)
+    }
+  }
+
+  /* 编辑器落点解析：文件拖入只打开文件，混入的目录必须被过滤。 */
+  {
+    const explorerDropPaths = G.explorerDropPaths
+    check('explorerDropPaths helper exposed', typeof explorerDropPaths === 'function')
+    if (typeof explorerDropPaths === 'function') {
+      const filePaths = explorerDropPaths({
+        entries: [
+          { path: 'src/app.ts', kind: 'file' },
+          { path: 'src', kind: 'dir' },
+          { path: '', kind: 'file' },
+        ],
+        paths: ['src/app.ts', 'src'],
+      })
+      check('explorerDropPaths filters directories', Array.isArray(filePaths) && filePaths.length === 1 && filePaths[0] === 'src/app.ts', JSON.stringify(filePaths))
+      const fallbackPaths = explorerDropPaths({ paths: ['README.md', 'src/app.ts'] })
+      check('explorerDropPaths supports legacy payload', Array.isArray(fallbackPaths) && fallbackPaths.join(',') === 'README.md,src/app.ts', JSON.stringify(fallbackPaths))
+    }
+  }
+
   const tabs = [
     { path: 'src/app.ts', content: 'export const x = 1\n', language: 'typescript', revision: 'r1', dirty: false },
     { path: 'README.md', content: '# hi\n', language: 'markdown', revision: 'r2', dirty: true },
@@ -208,13 +313,33 @@ if (G !== undefined) {
 
 // 通过 fake hooks 直接调用主组件函数体（会执行 hooks 与首次渲染分支）
 try {
-  mainPanel.component({
+  capturedEffects.length = 0
+  captureEffects = true
+  G.GufaApp({
     useSessions: () => null,
-    usePanelInfo: () => ({ activePanelId: 'gufa-code' }),
   })
+  captureEffects = false
   check('render body: GufaApp', true)
 } catch (error) {
+  captureEffects = false
   check('render body: GufaApp', false, error instanceof Error ? `${error.message}\n${error.stack}` : String(error))
+}
+
+/* ── 会话状态同步：读取 uiSession.sessionStatus 必须通过 Cordis inject 检查 ── */
+{
+  const statusEffect = capturedEffects.find((fn) => String(fn).includes('uiSession'))
+  check('GufaApp registers session status sync effect', typeof statusEffect === 'function')
+  let effectError = ''
+  let dispose = undefined
+  try {
+    if (typeof statusEffect === 'function') dispose = statusEffect()
+  } catch (error) {
+    effectError = error instanceof Error ? error.message : String(error)
+  }
+  check('session status effect reads uiSession.sessionStatus with inject', effectError === '', effectError)
+  check('session status effect subscribes to status table', sessionStatusSubscriptions === 1, String(sessionStatusSubscriptions))
+  if (typeof dispose === 'function') dispose()
+  check('session status effect unsubscribes on cleanup', sessionStatusSubscriptions === 0, String(sessionStatusSubscriptions))
 }
 
 /* ── 组件引用检查：h(SomeComponent) 必须是本文件的函数声明或 G.* 挂载 ───────── */

@@ -422,11 +422,19 @@ G.Explorer = function Explorer(props) {
             },
             onDragStart: (event) => {
               const dragPaths = multi.length > 0 && multi.includes(entry.path) ? multi.slice() : [entry.path]
+              const dragEntries = dragPaths.map((path) => {
+                const remembered = kindByPathRef.current.get(path)
+                const row = flatRows.find((item) => item.path === path)
+                return {
+                  path,
+                  kind: path === entry.path ? entry.kind : (remembered ?? (row === undefined ? 'file' : row.kind)),
+                }
+              })
               internalDragRef.current = dragPaths
               try {
                 if (event.dataTransfer !== null && event.dataTransfer !== undefined) {
                   event.dataTransfer.effectAllowed = 'copyMove'
-                  event.dataTransfer.setData(GUFA_EXPLORER_MOVE_TYPE, JSON.stringify({ paths: dragPaths }))
+                  event.dataTransfer.setData(GUFA_EXPLORER_MOVE_TYPE, JSON.stringify({ paths: dragPaths, entries: dragEntries }))
                 }
               } catch {
                 /* ignore */
@@ -531,6 +539,12 @@ G.Explorer = function Explorer(props) {
         selectRoot()
       },
       onKeyDown: (event) => {
+        if (event.key === 'F2') {
+          if (selected === null || selected.path === '') return
+          event.preventDefault()
+          props.onRename?.(selected.path)
+          return
+        }
         if (event.key === 'Enter') {
           if (selected === null || selected.path === '') return
           event.preventDefault()

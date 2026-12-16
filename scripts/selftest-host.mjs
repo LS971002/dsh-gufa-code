@@ -5,7 +5,7 @@
  * 用法：node scripts/selftest-host.mjs
  */
 import { execFileSync } from 'node:child_process'
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -111,6 +111,46 @@ try {
   await call(router, 'fs.delete', { root, path: 'src/helper.ts' })
   const afterDelete = await call(router, 'fs.list', { root, path: 'src' })
   check('delete applied', !afterDelete.entries.some((entry) => entry.name === 'helper.ts'))
+
+  console.log('fs.trash / fs.untrash 跨设备回退')
+  /* 资源管理器删除走软删除：项目可能在 D:，系统临时目录在 C:。这里在测试进程
+     的工作目录盘上建项目，以便在 Windows 上真实触发 rename 的 EXDEV。 */
+  const crossRoot = mkdtempSync(join(process.cwd(), 'gufa-selftest-cross-device-'))
+  let crossProjectRoot = null
+  let crossTrashId = null
+  try {
+    writeFileSync(join(crossRoot, 'cross-file.txt'), 'cross-device-file\n', 'utf8')
+    mkdirSync(join(crossRoot, 'nested'))
+    writeFileSync(join(crossRoot, 'nested', 'child.txt'), 'nested-content\n', 'utf8')
+    const opened = await call(router, 'project.open', { path: crossRoot })
+    crossProjectRoot = opened.root
+    try {
+      const trashedFile = await call(router, 'fs.trash', { root: crossProjectRoot, path: 'cross-file.txt' })
+      crossTrashId = trashedFile.id
+      check('trash file across devices', typeof trashedFile.id === 'string' && !existsSync(join(crossRoot, 'cross-file.txt')))
+      await call(router, 'fs.untrash', { root: crossProjectRoot, id: trashedFile.id, path: 'cross-file.txt' })
+      crossTrashId = null
+      const restored = await call(router, 'fs.read', { root: crossProjectRoot, path: 'cross-file.txt' })
+      check('untrash file across devices restores content', restored.content === 'cross-device-file\n')
+    } catch (error) {
+      check('trash file across devices', false, error instanceof Error ? `${error.code ?? ''} ${error.message}`.trim() : String(error))
+    }
+    try {
+      const trashedDir = await call(router, 'fs.trash', { root: crossProjectRoot, path: 'nested' })
+      crossTrashId = trashedDir.id
+      check('trash directory across devices', typeof trashedDir.id === 'string' && !existsSync(join(crossRoot, 'nested')))
+      await call(router, 'fs.untrash', { root: crossProjectRoot, id: trashedDir.id, path: 'nested' })
+      crossTrashId = null
+      const restoredChild = await call(router, 'fs.read', { root: crossProjectRoot, path: 'nested/child.txt' })
+      check('untrash directory across devices restores content', restoredChild.content === 'nested-content\n')
+    } catch (error) {
+      check('trash directory across devices', false, error instanceof Error ? `${error.code ?? ''} ${error.message}`.trim() : String(error))
+    }
+  } finally {
+    if (crossProjectRoot !== null) env.projects.forget(crossProjectRoot)
+    if (crossTrashId !== null) rmSync(join(tmpdir(), 'gufa-code-trash', crossTrashId), { recursive: true, force: true })
+    rmSync(crossRoot, { recursive: true, force: true })
+  }
 
   console.log('fs.languageOf (Monaco 语言映射)')
   const languageCases = [

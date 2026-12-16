@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } = React
     /* ...src/client/*.js 依序拼接... */
-    return { inject: [], apply }
+    return { inject: ['uiSession', 'uiSession.sessionStatus'], apply }
   },
 })
 ```
@@ -72,7 +72,7 @@ const G = {
 }
 ```
 
-- 所有网络请求同源、带浏览器登录态；Host 端用 `ctx.connection.requestRejection(req)` 鉴权。
+- 所有网络请求同源；Host 路由由 WebServer 的 `auth` 准入（API/WS 用 `required`，静态资产与票据终端流用 `anonymous`）并接收准入 `peer`。
 - 颜色只用主题 token（`--dsw-alias-*`、`--dsw-specific-sidebar-fill`）与必要的品牌/艺术色；
   必须在亮/暗主题都正确。
 - 所有可见文案走 `t()`；中英字典在 `locale/zh.json`、`locale/en.json`（同时作为插件元数据）。

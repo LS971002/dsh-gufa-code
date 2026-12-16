@@ -16,7 +16,7 @@ const GUFA_NS = 'gufa-code'
 const G = {}
 G.NS = GUFA_NS
 /** 客户端构建标记（排查页面是否加载了新代码时看标题栏） */
-G.BUILD = '1.3.237'
+G.BUILD = '1.3.241'
 G.PANEL_ID = 'gufa-code'
 /** 从哪个工作区点进来的（工作区菜单/节点按钮写入，App 启动时消费）。 */
 G.pendingEntryWorkspace = null
@@ -1764,9 +1764,13 @@ html[data-platform=darwin][data-fullscreen] .gufa-titlebar{height:44px;padding-l
   border-bottom:1px solid var(--gufa-border);background:var(--gufa-layer);scrollbar-width:none}
 .gufa-tabs::-webkit-scrollbar{display:none}
 .gufa-tab{display:flex;align-items:center;gap:7px;padding:0 8px 0 12px;border:0;border-right:1px solid var(--gufa-border);
-  background:transparent;color:var(--gufa-text-dim);cursor:pointer;font-size:12px;white-space:nowrap;max-width:220px;flex:0 0 auto}
+  background:transparent;color:var(--gufa-text-dim);cursor:pointer;font-size:12px;white-space:nowrap;max-width:220px;flex:0 0 auto;position:relative}
 .gufa-tab:hover{background:var(--gufa-hover)}
 .gufa-tab[data-active]{background:var(--gufa-bg);color:var(--gufa-text);box-shadow:inset 0 2px 0 var(--gufa-accent)}
+.gufa-tab[data-tab-drop="before"]::before,.gufa-tab[data-tab-drop="after"]::after{content:"";position:absolute;top:0;bottom:0;width:2px;
+  background:var(--gufa-accent);pointer-events:none}
+.gufa-tab[data-tab-drop="before"]::before{left:-1px}
+.gufa-tab[data-tab-drop="after"]::after{right:-1px}
 .gufa-tab-name{overflow:hidden;text-overflow:ellipsis}
 /* VS Code 式「临时打开/预览」标签：斜体；双击/编辑后转正体 */
 .gufa-tab[data-preview] .gufa-tab-name{font-style:italic}
@@ -5518,7 +5522,6 @@ function GufaTerminalView(props) {
   const fitRef = useRef(null)
   const openerRef = useRef(null)
   const channelRef = useRef(null)
-  const ticketRef = useRef(null)
   const activeRef = useRef(props.active === true)
   const themeRef = useRef(props.theme)
   const palette = gufaTermPalette(props)
@@ -5562,8 +5565,7 @@ function GufaTerminalView(props) {
     let mode = fallbackMode ? 'fallback' : 'xterm'
     let term = null
     let fit = null
-    let streamAbort = null
-    let streamEnded = false
+    let socket = null
     let inputChain = Promise.resolve()
     let retryTimer = null
     let openFrame = 0
@@ -5602,6 +5604,21 @@ function GufaTerminalView(props) {
       if (typeof cols !== 'number' || typeof rows !== 'number') return
       const body = { root: root === null ? '' : root, id: terminalId, cols, rows }
       inputChain = inputChain.then(() => G.api('terminal.resize', body)).catch(() => {})
+    }
+
+    const closeSocket = () => {
+      if (socket === null) return
+      const current = socket
+      socket = null
+      try {
+        current.onopen = null
+        current.onmessage = null
+        current.onerror = null
+        current.onclose = null
+        current.close()
+      } catch {
+        /* ignore */
+      }
     }
 
     const writeTerm = (data) => {
@@ -5713,13 +5730,7 @@ function GufaTerminalView(props) {
           }
         }
         props.onExit(terminalId, code)
-        if (streamAbort !== null) {
-          try {
-            streamAbort()
-          } catch {
-            /* ignore */
-          }
-        }
+        closeSocket()
         return
       }
       if (value.type === 'error') {
@@ -5736,11 +5747,12 @@ function GufaTerminalView(props) {
           }
         }
         props.onExit(terminalId, null)
+        closeSocket()
       }
     }
 
     const scheduleReconnect = () => {
-      if (disposed || settled || fatal || streamEnded) return
+      if (disposed || settled || fatal) return
       attempts += 1
       if (attempts > 8) {
         writeNoticeLine(t('common.error'))
@@ -5753,11 +5765,10 @@ function GufaTerminalView(props) {
       }, delay)
     }
 
-    /* ── 传输：直连真实 Host 端口的 SSE（带票据）──────────────────────────
-     * 桌面壳页面源是 dsh-app://app：
-     *  - 相对路径 fetch 会走自定义协议，响应只能整体缓冲 → 不适合流；
-     *  - 直连 ws:// 时 Chromium 上行可发、下行帧不达；
-     * 于是输出用「真实 Host 基址 + 票据」的 SSE，输入/尺寸仍走相对路径 POST。 */
+    /* ── 传输：Host WebSocket（/gufa-code/ws）──────────────────────────────
+     * 桌面壳页面源是 dsh-app://app，不能直连跨源 Host SSE：DSH 0.3 的来源检查会拒绝。
+     * DSH Desktop 会为 ws://127.0.0.1 注入 Host Cookie 并改写 Origin，DSH 自身的
+     * API 流也走同一通道；输出/退出/回放走 WebSocket，输入/尺寸继续走相对路径 HTTP。 */
     const handleStreamEvent = (event) => {
       if (disposed) return
       if (event === null || typeof event !== 'object') return
@@ -5766,7 +5777,7 @@ function GufaTerminalView(props) {
         gufaTermDebug('terminal-io', `event#${loggedRawMessages} type=${event.type}`)
       }
       handleValue(event)
-      if (event.type === 'ready') {
+      if (event.type === 'ready' || event.type === 'hello' || event.type === 'hello2') {
         attempts = 0
         setConnected(true)
         fitNow()
@@ -5781,96 +5792,61 @@ function GufaTerminalView(props) {
       }
     }
 
-    const openStream = (ticket, since) => {
-      if (disposed) return
-      let base = location.href
-      try {
-        base = typeof G.serverBase === 'function' ? G.serverBase() : location.href
-        const url = new URL('gufa-code/terminal-stream', base)
-        url.searchParams.set('ticket', ticket)
-        url.searchParams.set('root', root === null ? '' : root)
-        url.searchParams.set('id', terminalId)
-        if (since !== undefined) url.searchParams.set('since', String(since))
-        const controller = new AbortController()
-        streamAbort = () => controller.abort()
-        gufaTermDebug('terminal-stream', `open ${url.origin} since=${since === undefined ? 'none' : since}`)
-        void (async () => {
-          try {
-            const response = await fetch(url.href, { method: 'GET', mode: 'cors', signal: controller.signal })
-            if (!response.ok || response.body === null) {
-              gufaTermDebug('terminal-stream', `http ${response.status}`)
-              if (!controller.signal.aborted) {
-                setConnected(false)
-                scheduleReconnect()
-              }
-              return
-            }
-            const reader = response.body.getReader()
-            const decoder = new TextDecoder()
-            let buffer = ''
-            for (;;) {
-              const { value, done } = await reader.read()
-              if (done) break
-              buffer += decoder.decode(value, { stream: true })
-              let index
-              while ((index = buffer.indexOf('\n\n')) >= 0) {
-                const chunk = buffer.slice(0, index)
-                buffer = buffer.slice(index + 2)
-                for (const line of chunk.split('\n')) {
-                  if (!line.startsWith('data: ')) continue
-                  let event
-                  try {
-                    event = JSON.parse(line.slice(6))
-                  } catch {
-                    continue
-                  }
-                  handleStreamEvent(event)
-                }
-              }
-            }
-            if (!controller.signal.aborted) {
-              setConnected(false)
-              scheduleReconnect()
-            }
-          } catch (error) {
-            if (controller.signal.aborted) return
-            gufaTermDebug('terminal-stream', `failed ${G.errorText(error)}`)
-            setConnected(false)
-            scheduleReconnect()
-          }
-        })()
-      } catch (error) {
-        gufaTermDebug('terminal-stream', `url-failed ${G.errorText(error)}`)
-        scheduleReconnect()
-      }
-    }
-
     const startStream = () => {
       if (disposed) return
-      if (streamAbort !== null) {
+      closeSocket()
+      const since = receivedBytes > 0 ? receivedBytes : undefined
+      const query = `?channel=terminal&root=${encodeURIComponent(root === null ? '' : root)}&id=${encodeURIComponent(terminalId)}${since === undefined ? '' : `&since=${since}`}`
+      let target
+      try {
+        target = G.wsUrl(query)
+      } catch (error) {
+        gufaTermDebug('terminal-ws', `url-failed ${G.errorText(error)}`)
+        scheduleReconnect()
+        return
+      }
+      let next
+      try {
+        next = new WebSocket(target)
+      } catch (error) {
+        gufaTermDebug('terminal-ws', `open-failed ${G.errorText(error)}`)
+        scheduleReconnect()
+        return
+      }
+      socket = next
+      next.onopen = () => {
+        if (disposed || socket !== next) return
+        attempts = 0
+        setConnected(true)
+        fitNow()
+        if (term !== null) postResize(term.cols, term.rows)
+      }
+      next.onmessage = (event) => {
+        if (disposed || socket !== next) return
+        let value
         try {
-          streamAbort()
+          value = JSON.parse(typeof event.data === 'string' ? event.data : '')
+        } catch {
+          return
+        }
+        handleStreamEvent(value)
+      }
+      next.onerror = () => {
+        if (disposed || socket !== next) return
+        gufaTermDebug('terminal-ws', 'socket-error')
+        try {
+          next.close()
         } catch {
           /* ignore */
         }
-        streamAbort = null
       }
-      streamEnded = false
-      const since = receivedBytes > 0 ? receivedBytes : undefined
-      G.api('terminal.wsTicket', {})
-        .then((value) => {
-          if (disposed) return
-          const ticket = value !== null && value !== undefined && typeof value.ticket === 'string' ? value.ticket : ''
-          if (ticket === '') {
-            scheduleReconnect()
-            return
-          }
-          openStream(ticket, since)
-        })
-        .catch((error) => {
-          gufaTermDebug('terminal-stream', `ticket-failed ${G.errorText(error)}`)
-          scheduleReconnect()
-        })
+      next.onclose = () => {
+        if (socket !== next) return
+        socket = null
+        if (disposed) return
+        setConnected(false)
+        if (!settled && !fatal) scheduleReconnect()
+      }
     }
 
     /* xterm 容器可能因为父面板隐藏而暂时 0 尺寸：等布局可用后再 open。 */
@@ -6067,14 +6043,7 @@ function GufaTerminalView(props) {
           /* ignore */
         }
       }
-      if (streamAbort !== null) {
-        try {
-          streamAbort()
-        } catch {
-          /* ignore */
-        }
-        streamAbort = null
-      }
+      closeSocket()
       try {
         offClearRequest()
       } catch {
@@ -8538,11 +8507,19 @@ G.Explorer = function Explorer(props) {
             },
             onDragStart: (event) => {
               const dragPaths = multi.length > 0 && multi.includes(entry.path) ? multi.slice() : [entry.path]
+              const dragEntries = dragPaths.map((path) => {
+                const remembered = kindByPathRef.current.get(path)
+                const row = flatRows.find((item) => item.path === path)
+                return {
+                  path,
+                  kind: path === entry.path ? entry.kind : (remembered ?? (row === undefined ? 'file' : row.kind)),
+                }
+              })
               internalDragRef.current = dragPaths
               try {
                 if (event.dataTransfer !== null && event.dataTransfer !== undefined) {
                   event.dataTransfer.effectAllowed = 'copyMove'
-                  event.dataTransfer.setData(GUFA_EXPLORER_MOVE_TYPE, JSON.stringify({ paths: dragPaths }))
+                  event.dataTransfer.setData(GUFA_EXPLORER_MOVE_TYPE, JSON.stringify({ paths: dragPaths, entries: dragEntries }))
                 }
               } catch {
                 /* ignore */
@@ -8647,6 +8624,12 @@ G.Explorer = function Explorer(props) {
         selectRoot()
       },
       onKeyDown: (event) => {
+        if (event.key === 'F2') {
+          if (selected === null || selected.path === '') return
+          event.preventDefault()
+          props.onRename?.(selected.path)
+          return
+        }
         if (event.key === 'Enter') {
           if (selected === null || selected.path === '') return
           event.preventDefault()
@@ -11068,7 +11051,8 @@ function install(ctx) {
 				if (!isOurs(event.dataTransfer)) return;
 				/* 资源管理器内部拖拽移动文件：交给 Explorer 自己的 drop 处理，不当作 @ 引用插入 */
 				if (event.dataTransfer !== null && Array.prototype.indexOf.call(event.dataTransfer.types, "application/x-gufa-explorer-move") !== -1
-					&& event.target instanceof Element && event.target.closest(".gufa-sidepanel") !== null) return;
+					&& event.target instanceof Element
+					&& (event.target.closest(".gufa-sidepanel") !== null || event.target.closest(".gufa-editor-area") !== null)) return;
 				if (dropZoneOf(event.target) === null) {
 					toast("松手位置不在输入框内，未插入", "err");
 					return;
@@ -13300,6 +13284,56 @@ const GUFA_LS = {
   tabs: 'gufa-code:tabs:v1',
 }
 
+const GUFA_TAB_DRAG_TYPE = 'application/x-gufa-editor-tab'
+
+/** 判断拖放事件是否携带指定 MIME 类型。 */
+function gufaDragHasType(event, type) {
+  const types = event?.dataTransfer?.types
+  if (types === undefined || types === null) return false
+  try {
+    return Array.from(types).includes(type)
+  } catch {
+    return false
+  }
+}
+
+/** 从资源管理器拖动载荷中提取可打开的文件路径；过滤目录并兼容只有 paths 的载荷。 */
+function gufaExplorerDropPaths(payload) {
+  if (payload === null || typeof payload !== 'object') return []
+  const entries = Array.isArray(payload.entries) ? payload.entries : []
+  if (entries.length > 0) {
+    return entries
+      .filter((entry) => entry !== null && typeof entry === 'object' && entry.kind !== 'dir' && typeof entry.path === 'string' && entry.path !== '')
+      .map((entry) => entry.path)
+  }
+  if (!Array.isArray(payload.paths)) return []
+  return payload.paths.filter((path) => typeof path === 'string' && path !== '')
+}
+G.explorerDropPaths = gufaExplorerDropPaths
+
+/** 把源标签移动到目标标签前/后；非法输入返回原数组，不破坏当前标签顺序。 */
+function gufaReorderTabs(tabs, fromPath, targetPath, after) {
+  if (!Array.isArray(tabs)) return tabs
+  if (typeof fromPath !== 'string' || typeof targetPath !== 'string' || fromPath === targetPath) return tabs
+  const fromIndex = tabs.findIndex((tab) => tab !== null && tab !== undefined && tab.path === fromPath)
+  if (fromIndex < 0 || !tabs.some((tab) => tab !== null && tab !== undefined && tab.path === targetPath)) return tabs
+  const next = tabs.slice()
+  const [moved] = next.splice(fromIndex, 1)
+  const targetIndex = next.findIndex((tab) => tab !== null && tab !== undefined && tab.path === targetPath)
+  if (targetIndex < 0) return tabs
+  next.splice(after === true ? targetIndex + 1 : targetIndex, 0, moved)
+  return next
+}
+G.reorderTabs = gufaReorderTabs
+
+/** 拖到标签左半部分插到前面，右半部分插到后面。 */
+function gufaTabDropAfter(event) {
+  const node = event?.currentTarget
+  if (node === null || node === undefined || typeof node.getBoundingClientRect !== 'function') return false
+  const rect = node.getBoundingClientRect()
+  return event.clientX > rect.left + rect.width / 2
+}
+
 function readJson(key) {
   try {
     const raw = localStorage.getItem(key)
@@ -13664,6 +13698,8 @@ G.GufaApp = function GufaApp(props) {
   const gitFetchRef = useRef({ root: '', at: 0 })
   const [modal, setModal] = useState(null)
   const [tabMenu, setTabMenu] = useState(null)
+  const [tabDropTarget, setTabDropTarget] = useState(null)
+  const tabDragPathRef = useRef(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [definitionPicker, setDefinitionPicker] = useState(null)
   const [trashUndo, setTrashUndo] = useState([])
@@ -16132,6 +16168,8 @@ G.GufaApp = function GufaApp(props) {
                 tabIndex: 0,
                 title: tab.title !== undefined && tab.title !== null ? tab.title : tab.path,
                 'data-preview': tab.preview === true ? '' : undefined,
+                'data-tab-drop': tabDropTarget !== null && tabDropTarget.path === tab.path ? (tabDropTarget.after === true ? 'after' : 'before') : undefined,
+                draggable: true,
                 onClick: () => handleSelectTab(tab.path),
                 onDoubleClick: () => pinTab(tab.path),
                 onContextMenu: (event) => {
@@ -16140,6 +16178,58 @@ G.GufaApp = function GufaApp(props) {
                   setTabMenu({ x: event.clientX, y: event.clientY, path: tab.path })
                 },
                 onAuxClick: (event) => { if (event.button === 1) closeTabWithConfirm(tab.path) },
+                onDragStart: (event) => {
+                  tabDragPathRef.current = tab.path
+                  setTabDropTarget(null)
+                  const transfer = event.dataTransfer
+                  if (transfer !== null && transfer !== undefined) {
+                    transfer.effectAllowed = 'move'
+                    try {
+                      transfer.setData(GUFA_TAB_DRAG_TYPE, tab.path)
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                },
+                onDragOver: (event) => {
+                  if (!gufaDragHasType(event, GUFA_TAB_DRAG_TYPE)) return
+                  if (tabDragPathRef.current === tab.path) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const transfer = event.dataTransfer
+                  if (transfer !== null && transfer !== undefined) transfer.dropEffect = 'move'
+                  const after = gufaTabDropAfter(event)
+                  setTabDropTarget((current) => (
+                    current !== null && current.path === tab.path && current.after === after
+                      ? current
+                      : { path: tab.path, after }
+                  ))
+                },
+                onDragLeave: (event) => {
+                  if (event.currentTarget instanceof Node && event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+                  setTabDropTarget((current) => (current !== null && current.path === tab.path ? null : current))
+                },
+                onDrop: (event) => {
+                  if (!gufaDragHasType(event, GUFA_TAB_DRAG_TYPE)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  let fromPath = tabDragPathRef.current
+                  try {
+                    const raw = event.dataTransfer === null || event.dataTransfer === undefined ? '' : event.dataTransfer.getData(GUFA_TAB_DRAG_TYPE)
+                    if (typeof raw === 'string' && raw !== '') fromPath = raw
+                  } catch {
+                    /* ignore */
+                  }
+                  const after = gufaTabDropAfter(event)
+                  tabDragPathRef.current = null
+                  setTabDropTarget(null)
+                  if (typeof fromPath !== 'string' || fromPath === '' || fromPath === tab.path) return
+                  setTabs((current) => gufaReorderTabs(current, fromPath, tab.path, after))
+                },
+                onDragEnd: () => {
+                  tabDragPathRef.current = null
+                  setTabDropTarget(null)
+                },
               },
               h(G.Icon, { name: 'file', size: 13 }),
               h('span', { className: 'gufa-tab-name' }, tab.title !== undefined && tab.title !== null ? tab.title : G.basename(tab.path)),
@@ -16379,7 +16469,34 @@ G.GufaApp = function GufaApp(props) {
           { className: 'gufa-main-row' },
           h(
             'div',
-            { className: 'gufa-editor-area' },
+            {
+              className: 'gufa-editor-area',
+              /* 捕获阶段接住：Monaco 可能对 drop 做 stopPropagation，捕获能保证文件树拖入稳定打开。 */
+              onDragOverCapture: (event) => {
+                if (!gufaDragHasType(event, GUFA_EXPLORER_MOVE_TYPE)) return
+                event.preventDefault()
+                event.stopPropagation()
+                const transfer = event.dataTransfer
+                if (transfer !== null && transfer !== undefined) transfer.dropEffect = 'copy'
+              },
+              onDropCapture: (event) => {
+                if (!gufaDragHasType(event, GUFA_EXPLORER_MOVE_TYPE)) return
+                event.preventDefault()
+                event.stopPropagation()
+                let payload = null
+                try {
+                  const raw = event.dataTransfer === null || event.dataTransfer === undefined ? '' : event.dataTransfer.getData(GUFA_EXPLORER_MOVE_TYPE)
+                  if (typeof raw === 'string' && raw !== '') payload = JSON.parse(raw)
+                } catch {
+                  payload = null
+                }
+                const paths = gufaExplorerDropPaths(payload)
+                if (paths.length === 0) return
+                void (async () => {
+                  for (const path of paths) await openFile(path)
+                })()
+              },
+            },
             banner !== ''
               ? h(
                   'div',
@@ -17622,7 +17739,8 @@ G.MoreMenuEntry = function MoreMenuEntry(props) {
 }
 
 const GUFA_PLUGIN = {
-  inject: [],
+  /* DSH 0.3 起 uiSession.sessionStatus 是独立子服务；未声明这两个依赖时 Cordis 会拒绝读取。 */
+  inject: ['uiSession', 'uiSession.sessionStatus'],
   apply(ctx) {
     G.ctx = ctx
 

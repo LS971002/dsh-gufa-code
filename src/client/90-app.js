@@ -9,6 +9,56 @@ const GUFA_LS = {
   tabs: 'gufa-code:tabs:v1',
 }
 
+const GUFA_TAB_DRAG_TYPE = 'application/x-gufa-editor-tab'
+
+/** 判断拖放事件是否携带指定 MIME 类型。 */
+function gufaDragHasType(event, type) {
+  const types = event?.dataTransfer?.types
+  if (types === undefined || types === null) return false
+  try {
+    return Array.from(types).includes(type)
+  } catch {
+    return false
+  }
+}
+
+/** 从资源管理器拖动载荷中提取可打开的文件路径；过滤目录并兼容只有 paths 的载荷。 */
+function gufaExplorerDropPaths(payload) {
+  if (payload === null || typeof payload !== 'object') return []
+  const entries = Array.isArray(payload.entries) ? payload.entries : []
+  if (entries.length > 0) {
+    return entries
+      .filter((entry) => entry !== null && typeof entry === 'object' && entry.kind !== 'dir' && typeof entry.path === 'string' && entry.path !== '')
+      .map((entry) => entry.path)
+  }
+  if (!Array.isArray(payload.paths)) return []
+  return payload.paths.filter((path) => typeof path === 'string' && path !== '')
+}
+G.explorerDropPaths = gufaExplorerDropPaths
+
+/** 把源标签移动到目标标签前/后；非法输入返回原数组，不破坏当前标签顺序。 */
+function gufaReorderTabs(tabs, fromPath, targetPath, after) {
+  if (!Array.isArray(tabs)) return tabs
+  if (typeof fromPath !== 'string' || typeof targetPath !== 'string' || fromPath === targetPath) return tabs
+  const fromIndex = tabs.findIndex((tab) => tab !== null && tab !== undefined && tab.path === fromPath)
+  if (fromIndex < 0 || !tabs.some((tab) => tab !== null && tab !== undefined && tab.path === targetPath)) return tabs
+  const next = tabs.slice()
+  const [moved] = next.splice(fromIndex, 1)
+  const targetIndex = next.findIndex((tab) => tab !== null && tab !== undefined && tab.path === targetPath)
+  if (targetIndex < 0) return tabs
+  next.splice(after === true ? targetIndex + 1 : targetIndex, 0, moved)
+  return next
+}
+G.reorderTabs = gufaReorderTabs
+
+/** 拖到标签左半部分插到前面，右半部分插到后面。 */
+function gufaTabDropAfter(event) {
+  const node = event?.currentTarget
+  if (node === null || node === undefined || typeof node.getBoundingClientRect !== 'function') return false
+  const rect = node.getBoundingClientRect()
+  return event.clientX > rect.left + rect.width / 2
+}
+
 function readJson(key) {
   try {
     const raw = localStorage.getItem(key)
@@ -373,6 +423,8 @@ G.GufaApp = function GufaApp(props) {
   const gitFetchRef = useRef({ root: '', at: 0 })
   const [modal, setModal] = useState(null)
   const [tabMenu, setTabMenu] = useState(null)
+  const [tabDropTarget, setTabDropTarget] = useState(null)
+  const tabDragPathRef = useRef(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [definitionPicker, setDefinitionPicker] = useState(null)
   const [trashUndo, setTrashUndo] = useState([])
@@ -2841,6 +2893,8 @@ G.GufaApp = function GufaApp(props) {
                 tabIndex: 0,
                 title: tab.title !== undefined && tab.title !== null ? tab.title : tab.path,
                 'data-preview': tab.preview === true ? '' : undefined,
+                'data-tab-drop': tabDropTarget !== null && tabDropTarget.path === tab.path ? (tabDropTarget.after === true ? 'after' : 'before') : undefined,
+                draggable: true,
                 onClick: () => handleSelectTab(tab.path),
                 onDoubleClick: () => pinTab(tab.path),
                 onContextMenu: (event) => {
@@ -2849,6 +2903,58 @@ G.GufaApp = function GufaApp(props) {
                   setTabMenu({ x: event.clientX, y: event.clientY, path: tab.path })
                 },
                 onAuxClick: (event) => { if (event.button === 1) closeTabWithConfirm(tab.path) },
+                onDragStart: (event) => {
+                  tabDragPathRef.current = tab.path
+                  setTabDropTarget(null)
+                  const transfer = event.dataTransfer
+                  if (transfer !== null && transfer !== undefined) {
+                    transfer.effectAllowed = 'move'
+                    try {
+                      transfer.setData(GUFA_TAB_DRAG_TYPE, tab.path)
+                    } catch {
+                      /* ignore */
+                    }
+                  }
+                },
+                onDragOver: (event) => {
+                  if (!gufaDragHasType(event, GUFA_TAB_DRAG_TYPE)) return
+                  if (tabDragPathRef.current === tab.path) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const transfer = event.dataTransfer
+                  if (transfer !== null && transfer !== undefined) transfer.dropEffect = 'move'
+                  const after = gufaTabDropAfter(event)
+                  setTabDropTarget((current) => (
+                    current !== null && current.path === tab.path && current.after === after
+                      ? current
+                      : { path: tab.path, after }
+                  ))
+                },
+                onDragLeave: (event) => {
+                  if (event.currentTarget instanceof Node && event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return
+                  setTabDropTarget((current) => (current !== null && current.path === tab.path ? null : current))
+                },
+                onDrop: (event) => {
+                  if (!gufaDragHasType(event, GUFA_TAB_DRAG_TYPE)) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  let fromPath = tabDragPathRef.current
+                  try {
+                    const raw = event.dataTransfer === null || event.dataTransfer === undefined ? '' : event.dataTransfer.getData(GUFA_TAB_DRAG_TYPE)
+                    if (typeof raw === 'string' && raw !== '') fromPath = raw
+                  } catch {
+                    /* ignore */
+                  }
+                  const after = gufaTabDropAfter(event)
+                  tabDragPathRef.current = null
+                  setTabDropTarget(null)
+                  if (typeof fromPath !== 'string' || fromPath === '' || fromPath === tab.path) return
+                  setTabs((current) => gufaReorderTabs(current, fromPath, tab.path, after))
+                },
+                onDragEnd: () => {
+                  tabDragPathRef.current = null
+                  setTabDropTarget(null)
+                },
               },
               h(G.Icon, { name: 'file', size: 13 }),
               h('span', { className: 'gufa-tab-name' }, tab.title !== undefined && tab.title !== null ? tab.title : G.basename(tab.path)),
@@ -3088,7 +3194,34 @@ G.GufaApp = function GufaApp(props) {
           { className: 'gufa-main-row' },
           h(
             'div',
-            { className: 'gufa-editor-area' },
+            {
+              className: 'gufa-editor-area',
+              /* 捕获阶段接住：Monaco 可能对 drop 做 stopPropagation，捕获能保证文件树拖入稳定打开。 */
+              onDragOverCapture: (event) => {
+                if (!gufaDragHasType(event, GUFA_EXPLORER_MOVE_TYPE)) return
+                event.preventDefault()
+                event.stopPropagation()
+                const transfer = event.dataTransfer
+                if (transfer !== null && transfer !== undefined) transfer.dropEffect = 'copy'
+              },
+              onDropCapture: (event) => {
+                if (!gufaDragHasType(event, GUFA_EXPLORER_MOVE_TYPE)) return
+                event.preventDefault()
+                event.stopPropagation()
+                let payload = null
+                try {
+                  const raw = event.dataTransfer === null || event.dataTransfer === undefined ? '' : event.dataTransfer.getData(GUFA_EXPLORER_MOVE_TYPE)
+                  if (typeof raw === 'string' && raw !== '') payload = JSON.parse(raw)
+                } catch {
+                  payload = null
+                }
+                const paths = gufaExplorerDropPaths(payload)
+                if (paths.length === 0) return
+                void (async () => {
+                  for (const path of paths) await openFile(path)
+                })()
+              },
+            },
             banner !== ''
               ? h(
                   'div',

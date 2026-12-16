@@ -37,7 +37,7 @@ const ctx = {
       return () => {}
     },
   },
-  connection: { requestRejection: () => undefined },
+  connection: { admit: () => ({ rejection: 401 }) },
 }
 
 const router = createRouter(ctx)
@@ -72,6 +72,9 @@ router.mount()
 check('api route mounted', routes.some((route) => route.path === '/gufa-code/api'))
 check('asset route mounted', routes.some((route) => route.path === '/gufa-code/asset'))
 check('ws upgrade mounted', upgrades.some((route) => route.path === '/gufa-code/ws'))
+check('api route requires auth', routes.find((route) => route.path === '/gufa-code/api')?.auth === 'required')
+check('asset route is anonymous', routes.find((route) => route.path === '/gufa-code/asset')?.auth === 'anonymous')
+check('ws upgrade requires auth', upgrades.find((route) => route.path === '/gufa-code/ws')?.auth === 'required')
 
 const first = await router.__dispatch('ping', { x: 42 })
 check('lazy first load dispatched', first.pong === 42 && first.generation === 1, JSON.stringify(first))

@@ -112,13 +112,28 @@ const ctx = {
       }
     },
   },
-  connection: { requestRejection: () => undefined },
+  /* DSH 0.3 起 connection.requestRejection 被移除，路由准入由 WebServer 的 auth 负责。 */
+  connection: { admit: () => ({ rejection: 401 }) },
   logger: { warn: () => {}, error: () => {} },
 }
 
 const plugin = await import('../index.js')
 check('plugin entry exposes apply', typeof plugin.apply === 'function' && plugin.name === 'dsh-gufa-code')
 plugin.apply(ctx)
+
+let authenticated = true
+function routePolicy(route, req) {
+  const url = new URL(req.url ?? '/', 'http://x')
+  return typeof route.auth === 'function'
+    ? route.auth({ headers: req.headers, method: req.method, url, transport: 'http', socket: req.socket })
+    : (route.auth ?? 'required')
+}
+function routeDenial(route, req) {
+  const policy = routePolicy(route, req)
+  if (policy === 'deny') return 403
+  if (policy === 'required' && !authenticated) return 401
+  return undefined
+}
 
 const server = createServer((req, res) => {
   const pathname = new URL(req.url ?? '/', 'http://x').pathname
@@ -130,9 +145,15 @@ const server = createServer((req, res) => {
     res.end('not found')
     return
   }
-  Promise.resolve(route.handler(req, res)).catch((error) => {
+  const denial = routeDenial(route, req)
+  if (denial !== undefined) {
+    res.writeHead(denial, { 'content-type': 'text/plain' })
+    res.end(denial === 401 ? 'unauthorized' : 'forbidden')
+    return
+  }
+  Promise.resolve(route.handler(req, res, authenticated ? {} : undefined)).catch((error) => {
     try {
-      res.writeHead(500)
+      res.writeHead(400)
       res.end(String(error))
     } catch {
       /* ignore */
@@ -146,7 +167,12 @@ server.on('upgrade', (req, socket, head) => {
     socket.destroy()
     return
   }
-  Promise.resolve(route.handler(req, socket, head)).catch(() => socket.destroy())
+  const denial = routeDenial(route, req)
+  if (denial !== undefined) {
+    socket.destroy()
+    return
+  }
+  Promise.resolve(route.handler(req, socket, head, authenticated ? {} : undefined)).catch(() => socket.destroy())
 })
 
 await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
@@ -194,6 +220,15 @@ try {
   check('xterm served', xterm.status === 200)
   const traversal = await fetch(`${base}/gufa-code/asset/monaco/..%2f..%2f..%2fpackage.json`)
   check('asset traversal rejected', traversal.status === 404 || traversal.status === 403, String(traversal.status))
+  check('api route requires auth', httpRoutes.find((route) => route.path === '/gufa-code/api')?.auth === 'required')
+  check('asset route is anonymous', httpRoutes.find((route) => route.path === '/gufa-code/asset')?.auth === 'anonymous')
+  check('terminal stream route is anonymous', httpRoutes.find((route) => route.path === '/gufa-code/terminal-stream')?.auth === 'anonymous')
+  check('ws upgrade requires auth', upgradeRoutes.find((route) => route.path === '/gufa-code/ws')?.auth === 'required')
+  const terminalWs = upgradeRoutes.find((route) => route.path === '/gufa-code/ws-terminal')
+  check('terminal ws upgrade uses ticket-aware auth',
+    typeof terminalWs?.auth === 'function'
+      && terminalWs.auth({ url: new URL('http://x/gufa-code/ws-terminal?ticket=t') }) === 'anonymous'
+      && terminalWs.auth({ url: new URL('http://x/gufa-code/ws-terminal') }) === 'required')
 
   /* chat.info / SSE */
   const info = await api('chat.info', {})
@@ -263,11 +298,13 @@ try {
     check('terminal.create ok', false, JSON.stringify(terminalCreated))
   }
 
-  /* 鉴权围栏：模拟 connection 拒绝 */
-  ctx.connection.requestRejection = () => 401
+  /* 鉴权围栏：模拟 WebServer 的 required 路由拒绝未认证请求 */
+  authenticated = false
   const denied = await api('chat.info', {})
   check('auth fence rejects', denied.status === 401, String(denied.status))
-  ctx.connection.requestRejection = () => undefined
+  const publicAsset = await fetch(`${base}/gufa-code/asset/xterm/xterm.js`)
+  check('anonymous asset still served when unauthenticated', publicAsset.status === 200, String(publicAsset.status))
+  authenticated = true
 } finally {
   await new Promise((resolve) => server.close(resolve))
   for (const dispose of effects.splice(0)) {

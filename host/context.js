@@ -7,7 +7,7 @@
  *   GET  /gufa-code/asset/<prefix>/<path>  静态资产（Monaco / xterm）
  *   WS   /gufa-code/ws/<path>      终端等长连接
  *
- * 鉴权复用 Harness 的 connection 服务（requestRejection），是本机已登录浏览器才能用。
+ * 鉴权交给 Harness WebServer 的路由 auth 准入（required / anonymous），是本机已登录浏览器才能用 API。
  */
 import { createReadStream } from 'node:fs'
 import { realpath, stat } from 'node:fs/promises'
@@ -70,14 +70,6 @@ export function sendError(res, error) {
     return
   }
   send(res, known.status, { ok: false, error: { code: known.code, message: known.message } })
-}
-
-/** 复用 Harness 鉴权与 Host/Origin 围栏。返回 true 表示放行。 */
-export function authorize(req, res, connection) {
-  const rejection = connection.requestRejection(req)
-  if (rejection === undefined) return true
-  send(res, rejection, { ok: false, error: { code: rejection === 401 ? 'unauthorized' : 'forbidden', message: 'unauthorized' } })
-  return false
 }
 
 /** 仅允许本机来源（终端等敏感长连接额外收紧）。 */
@@ -273,8 +265,8 @@ export function createRouter(ctx) {
       ctx.effect(() => ctx.webServer.register({
         kind: 'prefix',
         path: '/gufa-code/api',
+        auth: 'required',
         handler: async (req, res) => {
-          if (!authorize(req, res, ctx.connection)) return
           if (req.method !== 'POST') return send(res, 405, { ok: false, error: { code: 'method', message: 'POST required' } })
           const url = new URL(req.url ?? '/', 'http://dsh.local')
           const name = decodeURIComponent(url.pathname.slice('/gufa-code/api/'.length))
@@ -317,8 +309,8 @@ export function createRouter(ctx) {
       ctx.effect(() => ctx.webServer.register({
         kind: 'prefix',
         path: '/gufa-code/asset',
+        auth: 'anonymous',
         handler: async (req, res) => {
-          if (!authorize(req, res, ctx.connection)) return
           if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { ok: false, error: { code: 'method', message: 'GET required' } })
           const url = new URL(req.url ?? '/', 'http://dsh.local')
           const rest = decodeURIComponent(url.pathname.slice('/gufa-code/asset/'.length))
@@ -358,8 +350,9 @@ export function createRouter(ctx) {
 
       ctx.effect(() => ctx.webServer.registerUpgrade({
         path: '/gufa-code/ws',
+        auth: 'required',
         handler: async (req, socket, head) => {
-          if (ctx.connection.requestRejection(req) !== undefined || !localRequestAllowed(req)) {
+          if (!localRequestAllowed(req)) {
             socket.destroy()
             return
           }
