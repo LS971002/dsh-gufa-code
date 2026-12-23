@@ -59,6 +59,14 @@ function gufaTabDropAfter(event) {
   return event.clientX > rect.left + rect.width / 2
 }
 
+/** 规范化软删除目标：去重、过滤空路径，并丢弃已被父目录覆盖的子路径。 */
+function gufaResolveTrashTargets(input) {
+  const raw = (Array.isArray(input) ? input : [input]).filter((path) => typeof path === 'string' && path !== '')
+  const unique = [...new Set(raw)]
+  return unique.filter((path) => !unique.some((other) => other !== path && path.startsWith(`${other}/`)))
+}
+G.trashTargets = gufaResolveTrashTargets
+
 function readJson(key) {
   try {
     const raw = localStorage.getItem(key)
@@ -1370,29 +1378,48 @@ G.GufaApp = function GufaApp(props) {
     }
   }, [project, branchMenu, branchInput, closeBranchMenu, refreshGit])
 
-  /* ── 删除（无确认弹窗，软删除到临时目录，⌘Z 可撤销） ──────────────── */
-  const deleteEntry = useCallback(async (path) => {
-    if (project === null || typeof path !== 'string' || path === '') return
-    try {
-      const result = await G.api('fs.trash', { root: project.root, path })
-      if (result !== null && result !== undefined && typeof result.id === 'string') {
-        setTrashUndo((current) => [...current.slice(-19), { id: result.id, path: result.path ?? path, root: project.root }])
+  /* ── 删除（无确认弹窗，软删除到临时目录，⌘Z 可撤销；支持多选） ──────── */
+  const deleteEntry = useCallback(async (input) => {
+    if (project === null) return
+    const targets = gufaResolveTrashTargets(input)
+    if (targets.length === 0) return
+    const removed = []
+    const undoEntries = []
+    const failed = []
+    for (const path of targets) {
+      try {
+        const result = await G.api('fs.trash', { root: project.root, path })
+        const removedPath = typeof result?.path === 'string' ? result.path : path
+        removed.push(removedPath)
+        if (result !== null && result !== undefined && typeof result.id === 'string') {
+          undoEntries.push({ id: result.id, path: removedPath, root: project.root })
+        }
+      } catch (error) {
+        failed.push({ path, message: G.errorText(error) })
       }
-      setBanner('')
+    }
+    if (undoEntries.length > 0) {
+      setTrashUndo((current) => [...current, ...undoEntries].slice(-20))
+    }
+    if (removed.length > 0) {
+      const wasRemoved = (value) => typeof value === 'string' && removed.some((removedPath) => (
+        value === removedPath || value.startsWith(`${removedPath}/`)
+      ))
       // 文件/目录已删除：关闭对应编辑标签（目录则关闭其下所有文件）
-      const removedPath = typeof result?.path === 'string' ? result.path : path
-      setTabs((current) => current.filter((tab) => tab !== null && tab.path !== removedPath && !tab.path.startsWith(`${removedPath}/`)))
+      setTabs((current) => current.filter((tab) => tab !== null && tab !== undefined && !wasRemoved(tab.path)))
       setActivePath((current) => {
-        if (current === null) return current
-        if (current === removedPath || current.startsWith(`${removedPath}/`)) return null
-        return current
+        if (current === null || current === undefined) return null
+        return wasRemoved(current) ? null : current
       })
       setRefreshToken((token) => token + 1)
       setGitRefreshToken((token) => token + 1)
       void refreshGit()
       props?.onChanged?.()
-    } catch (error) {
-      setBanner(G.errorText(error))
+    }
+    if (failed.length > 0) {
+      setBanner(failed.length === 1 ? failed[0].message : `部分删除失败：${failed.map((item) => `${item.path}：${item.message}`).join('；')}`)
+    } else {
+      setBanner('')
     }
   }, [project, refreshGit])
 
@@ -2851,7 +2878,7 @@ G.GufaApp = function GufaApp(props) {
         onNewFile: (dir) => setModal({ type: 'newFile', dir: dir ?? '' }),
         onNewFolder: (dir) => setModal({ type: 'newFolder', dir: dir ?? '' }),
         onRename: (path) => setModal({ type: 'rename', path }),
-        onDelete: (path) => void deleteEntry(path),
+        onDelete: (targets) => void deleteEntry(targets),
       })),
     h('div', { key: 'search', style: { display: ui.view === 'search' ? 'flex' : 'none', flex: '1 1 auto', minHeight: 0, flexDirection: 'column' } },
       h(G.SearchPanel, {

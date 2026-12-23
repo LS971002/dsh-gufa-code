@@ -204,6 +204,7 @@ const sourceExplorer = readFileSync(join(root, 'src', 'client', '50-panels.js'),
 const sourceApp = readFileSync(join(root, 'src', 'client', '90-app.js'), 'utf8')
 const sourceDragRef = readFileSync(join(root, 'src', 'client', '58b-drag-ref.js'), 'utf8')
 check('Explorer drag payload includes entry kinds', sourceExplorer.includes('entries: dragEntries'))
+check('Explorer Delete key uses multi-selection helper', sourceExplorer.includes('gufaExplorerDeleteTargets(selected, multi)') && !sourceExplorer.includes('props.onDelete?.(selected.path)'))
 check('editor area wires Explorer file drop', sourceApp.includes('GUFA_EXPLORER_MOVE_TYPE') && sourceApp.includes('onDrop'))
 check('editor tabs are draggable', sourceApp.includes('GUFA_TAB_DRAG_TYPE') && sourceApp.includes('draggable: true'))
 check('drag-ref bridge yields editor drops to editor handler', sourceDragRef.includes('closest(".gufa-editor-area")'))
@@ -248,6 +249,28 @@ if (G !== undefined) {
       shiftKey: false,
     })
     check('Enter rename behavior remains intact', enterRenamedPath === 'src/app.ts', enterRenamedPath)
+  }
+
+  /* 多选删除：Delete 键必须把 multi 中的所有路径交给删除流程，而不是只取最后选中的 selected.path。 */
+  {
+    const deleteTargets = G.__explorer?.deleteTargets
+    check('Explorer deleteTargets helper exposed', typeof deleteTargets === 'function')
+    if (typeof deleteTargets === 'function') {
+      check('Explorer deleteTargets includes multi selection', deleteTargets({ path: 'folder-b', kind: 'dir' }, ['folder-a', 'folder-b']).join(',') === 'folder-a,folder-b')
+      check('Explorer deleteTargets falls back to single selection', deleteTargets({ path: 'folder-a', kind: 'dir' }, []).join(',') === 'folder-a')
+      check('Explorer deleteTargets ignores root/empty selection', deleteTargets({ path: '', kind: 'dir' }, []).length === 0)
+    }
+  }
+
+  /* 批量软删除目标：去重，并避免父目录和其子路径重复删除。 */
+  {
+    const trashTargets = G.trashTargets
+    check('trashTargets helper exposed', typeof trashTargets === 'function')
+    if (typeof trashTargets === 'function') {
+      check('trashTargets handles a single path', trashTargets('a').join(',') === 'a')
+      check('trashTargets handles arrays and dedupes', JSON.stringify(trashTargets(['a', 'b', 'a', ''])) === '["a","b"]')
+      check('trashTargets drops descendants of selected folders', JSON.stringify(trashTargets(['folder/child', 'folder', 'other'])) === '["folder","other"]')
+    }
   }
 
   /* 标签页重排：纯函数保证从左到右、从右到左、目标前后与非法输入都稳定。 */
@@ -577,6 +600,87 @@ if (windowStub.__GUFA_CODE__?.G?.__dock !== undefined) {
   const actual = shiftedConversation.getBoundingClientRect()
   check('dock corrects transformed containing block', Math.abs(actual.left - 700) <= 1 && Math.abs(actual.top - 40) <= 1, JSON.stringify(actual))
   D.restore(shiftedConversation, saved2)
+}
+
+/* ── 右侧官方会话：用户主动滚轮上翻时不能被贴底守护拉回 ─────────────────── */
+{
+  const createKeeper = windowStub.__GUFA_CODE__?.G?.__dock?.createChatFollowKeeper
+  check('dock exposes chat follow keeper', typeof createKeeper === 'function')
+  if (typeof createKeeper === 'function') {
+    const saved = {
+      requestAnimationFrame: windowStub.requestAnimationFrame,
+      cancelAnimationFrame: windowStub.cancelAnimationFrame,
+      setInterval: windowStub.setInterval,
+      clearInterval: windowStub.clearInterval,
+      setTimeout: windowStub.setTimeout,
+      clearTimeout: windowStub.clearTimeout,
+      visibilityState: documentStub.visibilityState,
+    }
+    const wait = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+    const makeScroller = () => {
+      const listeners = new Map()
+      let following = true
+      const scroller = {
+        isConnected: true,
+        scrollTop: 800,
+        scrollHeight: 1000,
+        clientHeight: 200,
+        firstElementChild: null,
+        querySelector(selector) {
+          return selector === '[data-chat-following-tail]' && following ? {} : null
+        },
+        addEventListener(type, handler) {
+          const list = listeners.get(type) ?? []
+          list.push(handler)
+          listeners.set(type, list)
+        },
+        removeEventListener(type, handler) {
+          const list = listeners.get(type)
+          if (list === undefined) return
+          listeners.set(type, list.filter((item) => item !== handler))
+        },
+      }
+      return {
+        scroller,
+        setFollowing(value) { following = value === true },
+        dispatch(type, event = {}) {
+          for (const handler of (listeners.get(type) ?? []).slice()) handler({ type, target: scroller, ...event })
+        },
+      }
+    }
+    windowStub.requestAnimationFrame = (fn) => setTimeout(fn, 0)
+    windowStub.cancelAnimationFrame = (handle) => clearTimeout(handle)
+    windowStub.setInterval = (fn, ms) => setInterval(fn, ms)
+    windowStub.clearInterval = (handle) => clearInterval(handle)
+    windowStub.clearTimeout = (handle) => clearTimeout(handle)
+    documentStub.visibilityState = 'visible'
+    const scroller = makeScroller()
+    const keeper = createKeeper()
+    try {
+      keeper.attach(scroller.scroller)
+      await wait(40)
+      scroller.dispatch('wheel', { deltaY: -120 })
+      scroller.scroller.scrollTop = 500
+      scroller.dispatch('scroll')
+      await wait(800)
+      check('chat follow yields to slow user wheel scroll', scroller.scroller.scrollTop === 500, String(scroller.scroller.scrollTop))
+
+      scroller.scroller.scrollTop = 800
+      scroller.dispatch('scroll')
+      scroller.scroller.scrollHeight = 1200
+      await wait(800)
+      check('chat follow resumes after user scrolls back to bottom', scroller.scroller.scrollTop === 1000, String(scroller.scroller.scrollTop))
+    } finally {
+      keeper.detach()
+      windowStub.requestAnimationFrame = saved.requestAnimationFrame
+      windowStub.cancelAnimationFrame = saved.cancelAnimationFrame
+      windowStub.setInterval = saved.setInterval
+      windowStub.clearInterval = saved.clearInterval
+      windowStub.setTimeout = saved.setTimeout
+      windowStub.clearTimeout = saved.clearTimeout
+      documentStub.visibilityState = saved.visibilityState
+    }
+  }
 }
 
 console.log(`\n${passed} passed, ${failed} failed`)

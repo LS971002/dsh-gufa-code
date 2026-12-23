@@ -5,6 +5,17 @@
 
 const GUFA_EXPLORER_MOVE_TYPE = 'application/x-gufa-explorer-move'
 
+/** 键盘删除目标：优先多选集合，否则当前单选；过滤空路径。 */
+function gufaExplorerDeleteTargets(selected, multi) {
+  const paths = Array.isArray(multi) && multi.length > 0
+    ? multi
+    : selected !== null && selected !== undefined && typeof selected.path === 'string'
+      ? [selected.path]
+      : []
+  return paths.filter((path) => typeof path === 'string' && path !== '')
+}
+G.__explorer = { deleteTargets: gufaExplorerDeleteTargets }
+
 /* ── 资源管理器 ────────────────────────────────────────────────────────── */
 G.Explorer = function Explorer(props) {
   const t = G.useT()
@@ -553,9 +564,10 @@ G.Explorer = function Explorer(props) {
         }
         const mod = event.metaKey || event.ctrlKey
         if (!mod || event.altKey) {
-          if (event.key === 'Delete' && selected !== null && selected.path !== '') {
+          const targets = event.key === 'Delete' ? gufaExplorerDeleteTargets(selected, multi) : []
+          if (targets.length > 0) {
             event.preventDefault()
-            props.onDelete?.(selected.path)
+            props.onDelete?.(targets)
           }
           return
         }
@@ -567,8 +579,11 @@ G.Explorer = function Explorer(props) {
           event.preventDefault()
           void pasteInto(selectedDir())
         } else if (key === 'backspace' || event.key === 'Delete') {
-          event.preventDefault()
-          if (selected !== null && selected.path !== '') props.onDelete?.(selected.path)
+          const targets = gufaExplorerDeleteTargets(selected, multi)
+          if (targets.length > 0) {
+            event.preventDefault()
+            props.onDelete?.(targets)
+          }
         }
       },
     },

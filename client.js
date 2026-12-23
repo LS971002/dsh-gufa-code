@@ -16,7 +16,7 @@ const GUFA_NS = 'gufa-code'
 const G = {}
 G.NS = GUFA_NS
 /** 客户端构建标记（排查页面是否加载了新代码时看标题栏） */
-G.BUILD = '1.3.241'
+G.BUILD = '1.3.242'
 G.PANEL_ID = 'gufa-code'
 /** 从哪个工作区点进来的（工作区菜单/节点按钮写入，App 启动时消费）。 */
 G.pendingEntryWorkspace = null
@@ -8090,6 +8090,17 @@ G.GitGraphView = function GitGraphView(props) {
 
 const GUFA_EXPLORER_MOVE_TYPE = 'application/x-gufa-explorer-move'
 
+/** 键盘删除目标：优先多选集合，否则当前单选；过滤空路径。 */
+function gufaExplorerDeleteTargets(selected, multi) {
+  const paths = Array.isArray(multi) && multi.length > 0
+    ? multi
+    : selected !== null && selected !== undefined && typeof selected.path === 'string'
+      ? [selected.path]
+      : []
+  return paths.filter((path) => typeof path === 'string' && path !== '')
+}
+G.__explorer = { deleteTargets: gufaExplorerDeleteTargets }
+
 /* ── 资源管理器 ────────────────────────────────────────────────────────── */
 G.Explorer = function Explorer(props) {
   const t = G.useT()
@@ -8638,9 +8649,10 @@ G.Explorer = function Explorer(props) {
         }
         const mod = event.metaKey || event.ctrlKey
         if (!mod || event.altKey) {
-          if (event.key === 'Delete' && selected !== null && selected.path !== '') {
+          const targets = event.key === 'Delete' ? gufaExplorerDeleteTargets(selected, multi) : []
+          if (targets.length > 0) {
             event.preventDefault()
-            props.onDelete?.(selected.path)
+            props.onDelete?.(targets)
           }
           return
         }
@@ -8652,8 +8664,11 @@ G.Explorer = function Explorer(props) {
           event.preventDefault()
           void pasteInto(selectedDir())
         } else if (key === 'backspace' || event.key === 'Delete') {
-          event.preventDefault()
-          if (selected !== null && selected.path !== '') props.onDelete?.(selected.path)
+          const targets = gufaExplorerDeleteTargets(selected, multi)
+          if (targets.length > 0) {
+            event.preventDefault()
+            props.onDelete?.(targets)
+          }
         }
       },
     },
@@ -11549,6 +11564,7 @@ function gufaCreateChatFollowKeeper() {
   let frame = 0
   let retryTimer = 0
   let forceUntil = 0
+  let userHold = false
   let diagnosticsLeft = 24
   const diag = (message) => {
     if (diagnosticsLeft <= 0) return
@@ -11567,7 +11583,7 @@ function gufaCreateChatFollowKeeper() {
       return false
     }
   }
-  const shouldFollow = () => hasFollowAttr() || Date.now() < forceUntil
+  const shouldFollow = () => !userHold && (hasFollowAttr() || Date.now() < forceUntil)
   const toBottom = () => {
     if (scroller === null || !scroller.isConnected) return
     try {
@@ -11601,11 +11617,74 @@ function gufaCreateChatFollowKeeper() {
     if (frame !== 0) return
     frame = window.requestAnimationFrame(pump)
   }
-  const onWheel = () => { forceUntil = 0 }
+  /**
+   * 判断滚轮事件会不会先被会话内部的滚动区块消费。
+   * 例如消息里的长输出框仍能向上滚时，不应该因此暂停外层会话的贴底。
+   */
+  const wheelConsumedByInner = (event) => {
+    const delta = typeof event?.deltaY === 'number' ? event.deltaY : 0
+    if (delta === 0) return false
+    try {
+      let node = event.target
+      while (node !== null && node !== undefined && node !== scroller) {
+        if (node.nodeType === 1 && node.scrollHeight > node.clientHeight + 1) {
+          let scrollable = false
+          try {
+            const overflowY = window.getComputedStyle(node).overflowY
+            scrollable = overflowY === 'auto' || overflowY === 'scroll' || overflowY === 'overlay'
+          } catch {
+            scrollable = false
+          }
+          if (scrollable) {
+            if (delta < 0 ? node.scrollTop > 0.5 : node.scrollTop + node.clientHeight < node.scrollHeight - 0.5) return true
+          }
+        }
+        node = node.parentElement ?? null
+      }
+    } catch {
+      /* 非浏览器 DOM 或异常目标：按外层滚动处理 */
+    }
+    return false
+  }
+
+  const onWheel = (event) => {
+    forceUntil = 0
+    if (typeof event?.deltaY !== 'number' || event.deltaY >= 0) return
+    try {
+      if (scroller === null || !scroller.isConnected) return
+      const max = scroller.scrollHeight - scroller.clientHeight
+      if (max <= 1 || scroller.scrollTop <= 0.5) return
+      if (wheelConsumedByInner(event)) return
+      /* DSH 的 following-tail 要等用户滚动采样后才撤销；这期间由本守护先让出，
+         避免它把慢速滚轮回弹回底部。用户重新滚到底后由 onScroll 恢复。 */
+      userHold = true
+      if (retryTimer !== 0) {
+        window.clearTimeout(retryTimer)
+        retryTimer = 0
+      }
+      if (frame !== 0) {
+        window.cancelAnimationFrame(frame)
+        frame = 0
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  const onTouchStart = () => { forceUntil = 0 }
+  const onScroll = () => {
+    if (!userHold || scroller === null || !scroller.isConnected) return
+    try {
+      const max = scroller.scrollHeight - scroller.clientHeight
+      if (max <= 1 || scroller.scrollTop >= max - 2) userHold = false
+    } catch {
+      /* ignore */
+    }
+  }
   const onKeyDown = (event) => {
     if (event.key !== 'Enter' || event.shiftKey === true || event.isComposing === true) return
     try {
       if (event.target instanceof Element && event.target.closest('[data-composer-input], [data-composer-seat]') !== null) {
+        userHold = false
         forceUntil = Date.now() + 2500
         schedule()
       }
@@ -11616,6 +11695,7 @@ function gufaCreateChatFollowKeeper() {
   const onPointerDown = (event) => {
     try {
       if (event.target instanceof Element && event.target.closest('[data-composer-seat]') !== null) {
+        userHold = false
         forceUntil = Date.now() + 2500
         schedule()
       }
@@ -11654,7 +11734,8 @@ function gufaCreateChatFollowKeeper() {
       if (shouldFollow()) schedule()
     }, 700)
     next.addEventListener('wheel', onWheel, { passive: true })
-    next.addEventListener('touchstart', onWheel, { passive: true })
+    next.addEventListener('scroll', onScroll, { passive: true })
+    next.addEventListener('touchstart', onTouchStart, { passive: true })
     next.addEventListener('keydown', onKeyDown, true)
     next.addEventListener('pointerdown', onPointerDown, true)
     diag(`attach top=${Math.round(next.scrollTop)} max=${Math.round(next.scrollHeight - next.clientHeight)} follow=${hasFollowAttr()}`)
@@ -11679,12 +11760,14 @@ function gufaCreateChatFollowKeeper() {
     resizeObserver = null
     if (scroller !== null) {
       scroller.removeEventListener('wheel', onWheel)
-      scroller.removeEventListener('touchstart', onWheel)
+      scroller.removeEventListener('scroll', onScroll)
+      scroller.removeEventListener('touchstart', onTouchStart)
       scroller.removeEventListener('keydown', onKeyDown, true)
       scroller.removeEventListener('pointerdown', onPointerDown, true)
     }
     scroller = null
     forceUntil = 0
+    userHold = false
   }
   return { attach, detach }
 }
@@ -11840,6 +11923,7 @@ G.__dock = {
   placeDockedConversation: gufaPlaceDockedConversation,
   snapshot: gufaSnapshotDockTarget,
   restore: gufaRestoreDockTarget,
+  createChatFollowKeeper: gufaCreateChatFollowKeeper,
 }
 
 /** 从 DSH 会话里的文件引用按钮提取路径/行号，然后在古法编辑器里打开。 */
@@ -13334,6 +13418,14 @@ function gufaTabDropAfter(event) {
   return event.clientX > rect.left + rect.width / 2
 }
 
+/** 规范化软删除目标：去重、过滤空路径，并丢弃已被父目录覆盖的子路径。 */
+function gufaResolveTrashTargets(input) {
+  const raw = (Array.isArray(input) ? input : [input]).filter((path) => typeof path === 'string' && path !== '')
+  const unique = [...new Set(raw)]
+  return unique.filter((path) => !unique.some((other) => other !== path && path.startsWith(`${other}/`)))
+}
+G.trashTargets = gufaResolveTrashTargets
+
 function readJson(key) {
   try {
     const raw = localStorage.getItem(key)
@@ -14645,29 +14737,48 @@ G.GufaApp = function GufaApp(props) {
     }
   }, [project, branchMenu, branchInput, closeBranchMenu, refreshGit])
 
-  /* ── 删除（无确认弹窗，软删除到临时目录，⌘Z 可撤销） ──────────────── */
-  const deleteEntry = useCallback(async (path) => {
-    if (project === null || typeof path !== 'string' || path === '') return
-    try {
-      const result = await G.api('fs.trash', { root: project.root, path })
-      if (result !== null && result !== undefined && typeof result.id === 'string') {
-        setTrashUndo((current) => [...current.slice(-19), { id: result.id, path: result.path ?? path, root: project.root }])
+  /* ── 删除（无确认弹窗，软删除到临时目录，⌘Z 可撤销；支持多选） ──────── */
+  const deleteEntry = useCallback(async (input) => {
+    if (project === null) return
+    const targets = gufaResolveTrashTargets(input)
+    if (targets.length === 0) return
+    const removed = []
+    const undoEntries = []
+    const failed = []
+    for (const path of targets) {
+      try {
+        const result = await G.api('fs.trash', { root: project.root, path })
+        const removedPath = typeof result?.path === 'string' ? result.path : path
+        removed.push(removedPath)
+        if (result !== null && result !== undefined && typeof result.id === 'string') {
+          undoEntries.push({ id: result.id, path: removedPath, root: project.root })
+        }
+      } catch (error) {
+        failed.push({ path, message: G.errorText(error) })
       }
-      setBanner('')
+    }
+    if (undoEntries.length > 0) {
+      setTrashUndo((current) => [...current, ...undoEntries].slice(-20))
+    }
+    if (removed.length > 0) {
+      const wasRemoved = (value) => typeof value === 'string' && removed.some((removedPath) => (
+        value === removedPath || value.startsWith(`${removedPath}/`)
+      ))
       // 文件/目录已删除：关闭对应编辑标签（目录则关闭其下所有文件）
-      const removedPath = typeof result?.path === 'string' ? result.path : path
-      setTabs((current) => current.filter((tab) => tab !== null && tab.path !== removedPath && !tab.path.startsWith(`${removedPath}/`)))
+      setTabs((current) => current.filter((tab) => tab !== null && tab !== undefined && !wasRemoved(tab.path)))
       setActivePath((current) => {
-        if (current === null) return current
-        if (current === removedPath || current.startsWith(`${removedPath}/`)) return null
-        return current
+        if (current === null || current === undefined) return null
+        return wasRemoved(current) ? null : current
       })
       setRefreshToken((token) => token + 1)
       setGitRefreshToken((token) => token + 1)
       void refreshGit()
       props?.onChanged?.()
-    } catch (error) {
-      setBanner(G.errorText(error))
+    }
+    if (failed.length > 0) {
+      setBanner(failed.length === 1 ? failed[0].message : `部分删除失败：${failed.map((item) => `${item.path}：${item.message}`).join('；')}`)
+    } else {
+      setBanner('')
     }
   }, [project, refreshGit])
 
@@ -16126,7 +16237,7 @@ G.GufaApp = function GufaApp(props) {
         onNewFile: (dir) => setModal({ type: 'newFile', dir: dir ?? '' }),
         onNewFolder: (dir) => setModal({ type: 'newFolder', dir: dir ?? '' }),
         onRename: (path) => setModal({ type: 'rename', path }),
-        onDelete: (path) => void deleteEntry(path),
+        onDelete: (targets) => void deleteEntry(targets),
       })),
     h('div', { key: 'search', style: { display: ui.view === 'search' ? 'flex' : 'none', flex: '1 1 auto', minHeight: 0, flexDirection: 'column' } },
       h(G.SearchPanel, {
