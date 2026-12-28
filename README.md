@@ -39,7 +39,7 @@ dsh plugin add dsh-gufa-code
 
 或在 DSH 桌面端 / `dsh web` 的 **插件 → 插件市场** 里搜索「古法编程 / dsh-gufa-code」安装。
 
-要求：DeepSeek Harness **0.3.0-rc.2** 及以上（0.3.x）；支持桌面端与浏览器里的 `dsh web`。
+要求：DeepSeek Harness **0.4.0-rc.1** 及以上（0.4.x）；支持桌面端与浏览器里的 `dsh web`。
 
 ## Fork 分支与上游同步（本仓库）
 
@@ -193,7 +193,19 @@ npm run sync:upstream
 
 ## 更新日志
 
-### 1.3.242（最新）
+### 1.3.243（最新）
+
+**DSH 0.4.0-rc.1 兼容**
+- `engines.dsh` 提升为 `^0.4.0-rc.1`，通过 DSH 0.4 的插件版本校验，可正常安装、启动与热更新。
+- 客户端 Cordis 关联服务键迁移为 `uiSession:sessionStatus`（属性访问仍为 `uiSession.sessionStatus`），恢复会话运行状态、待审批/待回答标记和未读提醒。
+- 工作区目录改读 DSH 0.4 的 `workspaceRegistry.environments.mainDirectory(defaultEnvironmentId)`（`Workspace.path` 已移除）；工作区菜单入口与“切换会话”弹窗继续可用。
+- 适配 `sessionQuery.readTitleSnapshots()` 返回的 `SessionTitleObservationResult[]` 数组，保证工作区会话标题与排序正常。
+- 工作区右键菜单识别 DSH 0.4 新的“编辑工作区…”项（原“重命名”），确保“古法编程”入口仍会注入；同时保留旧文案匹配。
+
+**稳定性**
+- 修复 xterm UMD 脚本加载时删除全局 `define` 与 Monaco AMD 懒加载语言模块的竞态，避免打开 Markdown 等文件时出现 `define is not a function`；xterm 改为在局部作用域内执行，不再改动页面的 AMD 加载器。
+
+### 1.3.242
 
 **资源管理器**
 - 修复多选文件夹/文件后按 `Delete` 只删除一个的问题：键盘删除会批量处理当前多选集合；`Ctrl/Cmd+Backspace` 同样支持多选。批量删除会去重并忽略已被父目录覆盖的子路径，部分失败时继续完成其余项并显示错误。

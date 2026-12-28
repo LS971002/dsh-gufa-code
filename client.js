@@ -16,7 +16,7 @@ const GUFA_NS = 'gufa-code'
 const G = {}
 G.NS = GUFA_NS
 /** 客户端构建标记（排查页面是否加载了新代码时看标题栏） */
-G.BUILD = '1.3.242'
+G.BUILD = '1.3.243'
 G.PANEL_ID = 'gufa-code'
 /** 从哪个工作区点进来的（工作区菜单/节点按钮写入，App 启动时消费）。 */
 G.pendingEntryWorkspace = null
@@ -5114,66 +5114,36 @@ const GUFA_TERM_FIT_ID = 'gufa-code/xterm-addon-fit.js'
 /** @type {Promise<{ Terminal: Function, FitAddon: Function }> | null} */
 let gufaTermAssetsPromise = null
 
-/** 页面里可能被其他插件注入全局 `module` / `exports`，UMD 会误判成 Node 环境而不挂 window。 */
-function gufaHideNodeGlobals() {
-  const g = globalThis
-  const hadModule = Object.prototype.hasOwnProperty.call(g, 'module')
-  const hadExports = Object.prototype.hasOwnProperty.call(g, 'exports')
-  const hadDefine = Object.prototype.hasOwnProperty.call(g, 'define')
-  const savedModule = g.module
-  const savedExports = g.exports
-  const savedDefine = g.define
-  try {
-    delete g.module
-  } catch {
-    /* ignore */
-  }
-  try {
-    delete g.exports
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.module !== 'undefined') g.module = undefined
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.exports !== 'undefined') g.exports = undefined
-  } catch {
-    /* ignore */
-  }
-  /* 关键：Monaco 的 AMD loader 会挂全局 define，UMD 会优先走 AMD 分支而不挂 window */
-  try {
-    delete g.define
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.define !== 'undefined') g.define = undefined
-  } catch {
-    /* ignore */
-  }
-  return () => {
-    try {
-      if (hadModule) g.module = savedModule
-      else delete g.module
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (hadExports) g.exports = savedExports
-      else delete g.exports
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (hadDefine) g.define = savedDefine
-      else delete g.define
-    } catch {
-      /* ignore */
-    }
-  }
+/**
+ * 把 UMD 源码包进局部作用域：define/module/exports 全部遮蔽为 undefined，
+ * globalThis/self/window 指向真实 window，因此 UMD 走浏览器分支并挂到 window。
+ *
+ * 不能像旧实现那样在异步加载期间删除全局 define：Monaco 的 AMD loader 会用
+ * 它懒加载语言模块，删掉全局 define 会让同时进行的 markdown 等语言加载抛
+ * `define is not a function`。这里只在同步执行的内联脚本里做局部遮蔽。
+ */
+function gufaTermWrapUmd(code, src) {
+  const marker = `__gufaTermUmdError_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+  const source = String(src).replace(/[\r\n]/g, '')
+  const scriptText = [
+    '(function () {',
+    `  var marker = ${JSON.stringify(marker)};`,
+    '  window[marker] = null;',
+    '  try {',
+    '    (function (define, module, exports, globalThis, self, window) {',
+    code,
+    '    }).call(window, undefined, undefined, undefined, window, window, window);',
+    '  } catch (error) {',
+    '    window[marker] = error;',
+    '  }',
+    `  //# sourceURL=${source}`,
+    '})();',
+  ].join('\n')
+  return { scriptText, marker }
+}
+
+G.__terminalLoader = {
+  wrapUmd: gufaTermWrapUmd,
 }
 
 /** 从可能被污染的全局 module.exports 里抢救 UMD 导出。 */
@@ -5190,48 +5160,39 @@ function gufaRecoverUmd(name) {
   }
 }
 
-/** 在「隐藏 module/exports」的环境里注入并执行一个 UMD 脚本。 */
-function gufaTermLoadUmdScript(id, src) {
-  return new Promise((resolve, reject) => {
-    const restore = gufaHideNodeGlobals()
-    gufaTermLoadScript(id, src).then(
-      () => {
-        restore()
-        resolve()
-      },
-      (error) => {
-        restore()
-        reject(error)
-      },
-    )
-  })
-}
-
-/** 注入并等待一个 <script>；已成功加载过的直接复用。 */
-function gufaTermLoadScript(id, src) {
+/** 拉取一个 UMD 脚本并在隔离局部作用域里同步执行；已成功加载过的直接复用。 */
+async function gufaTermLoadUmdScript(id, src) {
   const existing = document.querySelector(`script[data-gufa="${id}"]`)
   if (existing !== null) {
-    if (existing.dataset.loaded === '1') return Promise.resolve()
-    return new Promise((resolve, reject) => {
-      existing.addEventListener('load', () => resolve(), { once: true })
-      existing.addEventListener('error', () => reject(new Error(`无法加载脚本：${src}`)), { once: true })
-    })
+    if (existing.dataset.loaded === '1') return
   }
-  return new Promise((resolve, reject) => {
-    const script = document.createElement('script')
-    script.src = src
-    script.async = true
-    script.dataset.gufa = id
-    script.addEventListener('load', () => {
-      script.dataset.loaded = '1'
-      resolve()
-    }, { once: true })
-    script.addEventListener('error', () => {
-      script.remove()
-      reject(new Error(`无法加载脚本：${src}`))
-    }, { once: true })
+  const response = await fetch(src, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`无法加载脚本：${src}（HTTP ${response.status}）`)
+  const code = await response.text()
+  const wrapped = gufaTermWrapUmd(code, src)
+  for (const node of Array.from(document.querySelectorAll(`script[data-gufa="${id}"]`))) node.remove()
+  const script = document.createElement('script')
+  script.dataset.gufa = id
+  script.textContent = wrapped.scriptText
+  let thrown = null
+  try {
     document.head.append(script)
-  })
+    thrown = window[wrapped.marker]
+  } catch (error) {
+    script.remove()
+    throw error
+  } finally {
+    try {
+      delete window[wrapped.marker]
+    } catch {
+      window[wrapped.marker] = undefined
+    }
+  }
+  if (thrown !== null && thrown !== undefined) {
+    script.remove()
+    throw thrown instanceof Error ? thrown : new Error(String(thrown))
+  }
+  script.dataset.loaded = '1'
 }
 
 /** 注入 xterm.css 并等待样式加载完成（失败也继续，xterm 仍可用）。 */
@@ -5286,7 +5247,7 @@ function gufaTermLoadAssets() {
   if (gufaTermAssetsPromise !== null) return gufaTermAssetsPromise
   gufaTermAssetsPromise = (async () => {
     await gufaTermIncludeCss()
-    // 清掉旧实例可能残留/误加载的脚本节点，在隐藏 module/exports 的环境下重新执行一次。
+    // 清掉旧实例可能残留/误加载的脚本节点，在局部隔离 define/module/exports 后重新执行一次。
     for (const id of [GUFA_TERM_XTERM_ID, GUFA_TERM_FIT_ID]) {
       for (const node of Array.from(document.querySelectorAll(`script[data-gufa="${id}"]`))) node.remove()
     }
@@ -17483,10 +17444,22 @@ G.GufaApp = function GufaApp(props) {
  * 这是 build-client.mjs 拼接的最后一个文件，factory 必须在这里返回插件对象。
  */
 /**
- * 把「古法编程」作为一行注入到工作区行的「...」菜单里（第二个位置）。
+ * 把「古法编程」作为一行注入到工作区行的「...」菜单里。
  * DSH 的 workspace 菜单没有可用的 slot，只能在菜单弹出后克隆原生菜单项注入。
  * 菜单是复用的 portal 容器，打开时不产生 childList 变化，因此用点击/指针事件 + 轮询兜底触发扫描。
  */
+const GUFA_WORKSPACE_EDIT_LABEL = /^(?:重命名(?:工作区)?|编辑工作区|rename(?:\s+workspace)?|edit workspace)(?:…|\.{3})?$/i
+const GUFA_WORKSPACE_EDIT_TEXT = /(?:重命名(?:工作区)?|编辑工作区|rename(?:\s+workspace)?|edit workspace)/i
+
+/** 只匹配工作区编辑/重命名菜单项自身，避免误把「重命名会话」当成工作区菜单。 */
+function gufaWorkspaceMenuEditText(text) {
+  return GUFA_WORKSPACE_EDIT_LABEL.test(typeof text === 'string' ? text.trim() : '')
+}
+
+G.__workspaceMenu = {
+  isEditText: gufaWorkspaceMenuEditText,
+}
+
 G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
   if (typeof document === 'undefined') return () => {}
   let lastWorkspaceKey = ''
@@ -17515,7 +17488,6 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
     }
   }
 
-  const isRenameText = (text) => text === '重命名' || /^rename$/i.test(text)
   const isDeleteText = (text) => text.includes('删除工作区') || /delete workspace/i.test(text)
 
   /** 找文本最深匹配的元素（避免选中包含图标的父容器）。 */
@@ -17528,19 +17500,19 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
     return best
   }
 
-  /** 同时包含「重命名 / 删除工作区」的最小容器。 */
+  /** 同时包含「编辑/重命名工作区」与「删除工作区」的最小容器。 */
   const findWorkspaceMenu = () => {
     for (const menu of Array.from(document.querySelectorAll('[role="menu"]'))) {
       const text = menu.textContent ?? ''
-      if (isDeleteText(text) && /重命名|rename/i.test(text)) return menu
+      if (isDeleteText(text) && GUFA_WORKSPACE_EDIT_TEXT.test(text)) return menu
     }
     for (const element of Array.from(document.body.querySelectorAll('div,ul,section'))) {
       const text = element.textContent ?? ''
-      if (!isDeleteText(text) || !/重命名|rename/i.test(text)) continue
+      if (!isDeleteText(text) || !GUFA_WORKSPACE_EDIT_TEXT.test(text)) continue
       let deeper = false
       for (const child of Array.from(element.children)) {
         const childText = child.textContent ?? ''
-        if (isDeleteText(childText) && /重命名|rename/i.test(childText)) {
+        if (isDeleteText(childText) && GUFA_WORKSPACE_EDIT_TEXT.test(childText)) {
           deeper = true
           break
         }
@@ -17552,11 +17524,11 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
 
   const injectInto = (menu) => {
     if (menu.querySelector('[data-gufa-workspace-menu]') !== null) return true
-    const renameEl = deepestByText(menu, isRenameText)
+    const editEl = deepestByText(menu, gufaWorkspaceMenuEditText)
     const deleteEl = deepestByText(menu, isDeleteText)
-    if (renameEl === null || deleteEl === null) return false
+    if (editEl === null || deleteEl === null) return false
     /* 两个菜单项的最近公共父节点 = 菜单列表容器 */
-    let list = renameEl.parentElement
+    let list = editEl.parentElement
     while (list !== null && !list.contains(deleteEl)) list = list.parentElement
     if (list === null) return false
     /* 从列表容器向上找一层得到完整的菜单项（含原生图标与内边距），而不是只克隆文字节点 */
@@ -17565,12 +17537,12 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
       while (item.parentElement !== null && item.parentElement !== list) item = item.parentElement
       return item
     }
-    const renameItem = liftToItem(renameEl)
+    const editItem = liftToItem(editEl)
     const deleteItem = liftToItem(deleteEl)
-    const row = renameItem.cloneNode(true)
+    const row = editItem.cloneNode(true)
     row.setAttribute('data-gufa-workspace-menu', '')
     /* 换标签：只替换最深的纯文本元素，保留原生图标 */
-    const label = deepestByText(row, isRenameText)
+    const label = deepestByText(row, gufaWorkspaceMenuEditText)
     if (label !== null && label.children.length === 0) label.textContent = labelOf()
     else row.textContent = labelOf()
     row.addEventListener('click', (event) => {
@@ -17850,8 +17822,8 @@ G.MoreMenuEntry = function MoreMenuEntry(props) {
 }
 
 const GUFA_PLUGIN = {
-  /* DSH 0.3 起 uiSession.sessionStatus 是独立子服务；未声明这两个依赖时 Cordis 会拒绝读取。 */
-  inject: ['uiSession', 'uiSession.sessionStatus'],
+  /* DSH 0.4 起 Cordis 关联服务键使用冒号；未声明这两个依赖时 Cordis 会拒绝读取。 */
+  inject: ['uiSession', 'uiSession:sessionStatus'],
   apply(ctx) {
     G.ctx = ctx
 

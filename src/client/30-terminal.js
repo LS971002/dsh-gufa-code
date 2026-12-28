@@ -28,66 +28,36 @@ const GUFA_TERM_FIT_ID = 'gufa-code/xterm-addon-fit.js'
 /** @type {Promise<{ Terminal: Function, FitAddon: Function }> | null} */
 let gufaTermAssetsPromise = null
 
-/** 页面里可能被其他插件注入全局 `module` / `exports`，UMD 会误判成 Node 环境而不挂 window。 */
-function gufaHideNodeGlobals() {
-  const g = globalThis
-  const hadModule = Object.prototype.hasOwnProperty.call(g, 'module')
-  const hadExports = Object.prototype.hasOwnProperty.call(g, 'exports')
-  const hadDefine = Object.prototype.hasOwnProperty.call(g, 'define')
-  const savedModule = g.module
-  const savedExports = g.exports
-  const savedDefine = g.define
-  try {
-    delete g.module
-  } catch {
-    /* ignore */
-  }
-  try {
-    delete g.exports
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.module !== 'undefined') g.module = undefined
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.exports !== 'undefined') g.exports = undefined
-  } catch {
-    /* ignore */
-  }
-  /* 关键：Monaco 的 AMD loader 会挂全局 define，UMD 会优先走 AMD 分支而不挂 window */
-  try {
-    delete g.define
-  } catch {
-    /* ignore */
-  }
-  try {
-    if (typeof g.define !== 'undefined') g.define = undefined
-  } catch {
-    /* ignore */
-  }
-  return () => {
-    try {
-      if (hadModule) g.module = savedModule
-      else delete g.module
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (hadExports) g.exports = savedExports
-      else delete g.exports
-    } catch {
-      /* ignore */
-    }
-    try {
-      if (hadDefine) g.define = savedDefine
-      else delete g.define
-    } catch {
-      /* ignore */
-    }
-  }
+/**
+ * 把 UMD 源码包进局部作用域：define/module/exports 全部遮蔽为 undefined，
+ * globalThis/self/window 指向真实 window，因此 UMD 走浏览器分支并挂到 window。
+ *
+ * 不能像旧实现那样在异步加载期间删除全局 define：Monaco 的 AMD loader 会用
+ * 它懒加载语言模块，删掉全局 define 会让同时进行的 markdown 等语言加载抛
+ * `define is not a function`。这里只在同步执行的内联脚本里做局部遮蔽。
+ */
+function gufaTermWrapUmd(code, src) {
+  const marker = `__gufaTermUmdError_${Date.now().toString(36)}_${Math.random().toString(36).slice(2)}`
+  const source = String(src).replace(/[\r\n]/g, '')
+  const scriptText = [
+    '(function () {',
+    `  var marker = ${JSON.stringify(marker)};`,
+    '  window[marker] = null;',
+    '  try {',
+    '    (function (define, module, exports, globalThis, self, window) {',
+    code,
+    '    }).call(window, undefined, undefined, undefined, window, window, window);',
+    '  } catch (error) {',
+    '    window[marker] = error;',
+    '  }',
+    `  //# sourceURL=${source}`,
+    '})();',
+  ].join('\n')
+  return { scriptText, marker }
+}
+
+G.__terminalLoader = {
+  wrapUmd: gufaTermWrapUmd,
 }
 
 /** 从可能被污染的全局 module.exports 里抢救 UMD 导出。 */
@@ -104,48 +74,39 @@ function gufaRecoverUmd(name) {
   }
 }
 
-/** 在「隐藏 module/exports」的环境里注入并执行一个 UMD 脚本。 */
-function gufaTermLoadUmdScript(id, src) {
-  return new Promise((resolve, reject) => {
-    const restore = gufaHideNodeGlobals()
-    gufaTermLoadScript(id, src).then(
-      () => {
-        restore()
-        resolve()
-      },
-      (error) => {
-        restore()
-        reject(error)
-      },
-    )
-  })
-}
-
-/** 注入并等待一个 <script>；已成功加载过的直接复用。 */
-function gufaTermLoadScript(id, src) {
+/** 拉取一个 UMD 脚本并在隔离局部作用域里同步执行；已成功加载过的直接复用。 */
+async function gufaTermLoadUmdScript(id, src) {
   const existing = document.querySelector(`script[data-gufa="${id}"]`)
   if (existing !== null) {
-    if (existing.dataset.loaded === '1') return Promise.resolve()
-    return new Promise((resolve, reject) => {
-      existing.addEventListener('load', () => resolve(), { once: true })
-      existing.addEventListener('error', () => reject(new Error(`无法加载脚本：${src}`)), { once: true })
-    })
+    if (existing.dataset.loaded === '1') return
   }
-  return new Promise((resolve, reject) => {
-    const script = document.createElement('script')
-    script.src = src
-    script.async = true
-    script.dataset.gufa = id
-    script.addEventListener('load', () => {
-      script.dataset.loaded = '1'
-      resolve()
-    }, { once: true })
-    script.addEventListener('error', () => {
-      script.remove()
-      reject(new Error(`无法加载脚本：${src}`))
-    }, { once: true })
+  const response = await fetch(src, { credentials: 'same-origin' })
+  if (!response.ok) throw new Error(`无法加载脚本：${src}（HTTP ${response.status}）`)
+  const code = await response.text()
+  const wrapped = gufaTermWrapUmd(code, src)
+  for (const node of Array.from(document.querySelectorAll(`script[data-gufa="${id}"]`))) node.remove()
+  const script = document.createElement('script')
+  script.dataset.gufa = id
+  script.textContent = wrapped.scriptText
+  let thrown = null
+  try {
     document.head.append(script)
-  })
+    thrown = window[wrapped.marker]
+  } catch (error) {
+    script.remove()
+    throw error
+  } finally {
+    try {
+      delete window[wrapped.marker]
+    } catch {
+      window[wrapped.marker] = undefined
+    }
+  }
+  if (thrown !== null && thrown !== undefined) {
+    script.remove()
+    throw thrown instanceof Error ? thrown : new Error(String(thrown))
+  }
+  script.dataset.loaded = '1'
 }
 
 /** 注入 xterm.css 并等待样式加载完成（失败也继续，xterm 仍可用）。 */
@@ -200,7 +161,7 @@ function gufaTermLoadAssets() {
   if (gufaTermAssetsPromise !== null) return gufaTermAssetsPromise
   gufaTermAssetsPromise = (async () => {
     await gufaTermIncludeCss()
-    // 清掉旧实例可能残留/误加载的脚本节点，在隐藏 module/exports 的环境下重新执行一次。
+    // 清掉旧实例可能残留/误加载的脚本节点，在局部隔离 define/module/exports 后重新执行一次。
     for (const id of [GUFA_TERM_XTERM_ID, GUFA_TERM_FIT_ID]) {
       for (const node of Array.from(document.querySelectorAll(`script[data-gufa="${id}"]`))) node.remove()
     }

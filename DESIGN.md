@@ -43,7 +43,7 @@ window.__ModuleLoader__.load({
     const h = React.createElement
     const { useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect } = React
     /* ...src/client/*.js 依序拼接... */
-    return { inject: ['uiSession', 'uiSession.sessionStatus'], apply }
+    return { inject: ['uiSession', 'uiSession:sessionStatus'], apply }
   },
 })
 ```

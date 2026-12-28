@@ -75,6 +75,22 @@ export function register(router, env) {
     }
   }
 
+  /** 工作区主目录：DSH 0.3 用 Workspace.path，0.4 起由默认环境的第一个资源提供。 */
+  function workspaceDirectory(registry, value) {
+    if (value === null || typeof value !== 'object') return ''
+    if (typeof value.path === 'string') return value.path
+    const environments = registry !== null && registry !== undefined ? registry.environments : undefined
+    if (environments === undefined || environments === null || typeof environments.mainDirectory !== 'function') return ''
+    const environmentId = typeof value.defaultEnvironmentId === 'string' ? value.defaultEnvironmentId : ''
+    if (environmentId === '') return ''
+    try {
+      const directory = environments.mainDirectory(environmentId)
+      return typeof directory === 'string' ? directory : ''
+    } catch {
+      return ''
+    }
+  }
+
   /** DSH 原生工作区列表（与经典模式同一份 workspaceRegistry 数据）。 */
   router.method('workspaces.list', async () => {
     const registry = serviceOf('workspaceRegistry')
@@ -92,7 +108,7 @@ export function register(router, env) {
         const value = item !== null && typeof item === 'object' ? item : {}
         return {
           id: typeof value.id === 'string' ? value.id : '',
-          path: typeof value.path === 'string' ? value.path : '',
+          path: workspaceDirectory(registry, value),
           title: typeof value.title === 'string' && value.title !== '' ? value.title : '',
         }
       })
@@ -139,12 +155,15 @@ export function register(router, env) {
       if (views.length === 0 && registry !== undefined && registry !== null && typeof registry.list === 'function') {
         source = 'registry'
         try {
-          views = registry.list().map((item) => ({
-            workspaceId: item.id,
-            path: item.path,
-            title: item.title,
-            sessionIds: Array.isArray(item.sessionIds) ? item.sessionIds : [],
-          }))
+          views = registry.list().map((item) => {
+            const value = item !== null && typeof item === 'object' ? item : {}
+            return {
+              workspaceId: value.id,
+              path: workspaceDirectory(registry, value),
+              title: value.title,
+              sessionIds: Array.isArray(value.sessionIds) ? value.sessionIds : [],
+            }
+          })
         } catch {
           views = []
         }
@@ -197,14 +216,30 @@ export function register(router, env) {
       try {
         if (query !== undefined && query !== null && typeof query.readTitleSnapshots === 'function' && membership.length > 0) {
           const snapshots = await query.readTitleSnapshots(membership, new AbortController().signal)
-          if (snapshots !== null && typeof snapshots === 'object' && Object.keys(snapshots).length > 0) {
+          const noteSnapshot = (id, snapshot) => {
+            if (snapshot === null || snapshot === undefined) return
+            titleKnown.add(id)
+            if (typeof snapshot.title === 'string') titleById.set(id, snapshot.title)
+            if (typeof snapshot.updatedAt === 'number') updatedAtById.set(id, snapshot.updatedAt)
+          }
+          if (Array.isArray(snapshots)) {
+            /* DSH 0.4 起返回 SessionTitleObservationResult[]，每个成员可能 fulfilled 或 rejected。 */
             batchResolved = true
+            for (const result of snapshots) {
+              if (result === null || typeof result !== 'object' || result.status !== 'fulfilled') continue
+              const id = typeof result.sessionId === 'string'
+                ? result.sessionId
+                : result.value?.session?.id
+              if (typeof id !== 'string' || id === '') continue
+              const observation = result.value !== null && typeof result.value === 'object' ? result.value : null
+              if (observation !== null) noteSnapshot(id, observation.title)
+            }
+          } else if (snapshots !== null && typeof snapshots === 'object') {
+            const hasSnapshot = snapshots instanceof Map ? snapshots.size > 0 : Object.keys(snapshots).length > 0
+            if (hasSnapshot) batchResolved = true
             for (const id of membership) {
-              const snapshot = snapshots[id] ?? snapshots.get?.(id)
-              if (snapshot === null || snapshot === undefined) continue
-              titleKnown.add(id)
-              if (typeof snapshot.title === 'string') titleById.set(id, snapshot.title)
-              if (typeof snapshot.updatedAt === 'number') updatedAtById.set(id, snapshot.updatedAt)
+              const snapshot = typeof snapshots.get === 'function' ? snapshots.get(id) : snapshots[id]
+              noteSnapshot(id, snapshot)
             }
           }
         }

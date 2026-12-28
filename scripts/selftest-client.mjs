@@ -101,7 +101,7 @@ const plugin = definition.factory((name) => {
 check('factory returned a plugin', plugin !== undefined && typeof plugin.apply === 'function', String(plugin))
 const injectedByPlugin = new Set(Array.isArray(plugin.inject) ? plugin.inject : [])
 check('client plugin injects uiSession', injectedByPlugin.has('uiSession'), JSON.stringify([...injectedByPlugin]))
-check('client plugin injects uiSession.sessionStatus', injectedByPlugin.has('uiSession.sessionStatus'), JSON.stringify([...injectedByPlugin]))
+check('client plugin injects uiSession:sessionStatus', injectedByPlugin.has('uiSession:sessionStatus'), JSON.stringify([...injectedByPlugin]))
 
 /* ── 假 Cordis ctx + slots ────────────────────────────────────────────── */
 const registrations = []
@@ -140,8 +140,8 @@ const sessionStatusSource = {
 }
 const uiSession = {
   get sessionStatus() {
-    if (!injectedByPlugin.has('uiSession.sessionStatus')) {
-      throw new Error('cannot get property "uiSession.sessionStatus" without inject')
+    if (!injectedByPlugin.has('uiSession:sessionStatus')) {
+      throw new Error('cannot get property "uiSession:sessionStatus" without inject')
     }
     return sessionStatusSource
   },
@@ -199,6 +199,18 @@ check('debug handle exposes G', G !== undefined && typeof G === 'object')
 
 check('workspace menu injector exposed', typeof G.installWorkspaceMenuEntry === 'function')
 check('GufaApp is a component function', typeof mainPanel.component === 'function')
+
+/* DSH 0.4 工作区菜单把“重命名”改为“编辑工作区…”；必须识别新文案，同时保留旧文案兼容。 */
+{
+  const workspaceMenu = G.__workspaceMenu
+  check('workspace menu label helpers exposed', typeof workspaceMenu?.isEditText === 'function')
+  if (typeof workspaceMenu?.isEditText === 'function') {
+    check('workspace menu recognizes 0.4 Chinese edit label', workspaceMenu.isEditText('编辑工作区…'))
+    check('workspace menu recognizes 0.4 English edit label', workspaceMenu.isEditText('Edit workspace…'))
+    check('workspace menu keeps legacy rename label', workspaceMenu.isEditText('重命名') && workspaceMenu.isEditText('Rename'))
+    check('workspace menu rejects unrelated rename labels', workspaceMenu.isEditText('重命名会话') === false && workspaceMenu.isEditText('Rename session') === false)
+  }
+}
 
 const sourceExplorer = readFileSync(join(root, 'src', 'client', '50-panels.js'), 'utf8')
 const sourceApp = readFileSync(join(root, 'src', 'client', '90-app.js'), 'utf8')

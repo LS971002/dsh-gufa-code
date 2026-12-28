@@ -3,10 +3,22 @@
  * 这是 build-client.mjs 拼接的最后一个文件，factory 必须在这里返回插件对象。
  */
 /**
- * 把「古法编程」作为一行注入到工作区行的「...」菜单里（第二个位置）。
+ * 把「古法编程」作为一行注入到工作区行的「...」菜单里。
  * DSH 的 workspace 菜单没有可用的 slot，只能在菜单弹出后克隆原生菜单项注入。
  * 菜单是复用的 portal 容器，打开时不产生 childList 变化，因此用点击/指针事件 + 轮询兜底触发扫描。
  */
+const GUFA_WORKSPACE_EDIT_LABEL = /^(?:重命名(?:工作区)?|编辑工作区|rename(?:\s+workspace)?|edit workspace)(?:…|\.{3})?$/i
+const GUFA_WORKSPACE_EDIT_TEXT = /(?:重命名(?:工作区)?|编辑工作区|rename(?:\s+workspace)?|edit workspace)/i
+
+/** 只匹配工作区编辑/重命名菜单项自身，避免误把「重命名会话」当成工作区菜单。 */
+function gufaWorkspaceMenuEditText(text) {
+  return GUFA_WORKSPACE_EDIT_LABEL.test(typeof text === 'string' ? text.trim() : '')
+}
+
+G.__workspaceMenu = {
+  isEditText: gufaWorkspaceMenuEditText,
+}
+
 G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
   if (typeof document === 'undefined') return () => {}
   let lastWorkspaceKey = ''
@@ -35,7 +47,6 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
     }
   }
 
-  const isRenameText = (text) => text === '重命名' || /^rename$/i.test(text)
   const isDeleteText = (text) => text.includes('删除工作区') || /delete workspace/i.test(text)
 
   /** 找文本最深匹配的元素（避免选中包含图标的父容器）。 */
@@ -48,19 +59,19 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
     return best
   }
 
-  /** 同时包含「重命名 / 删除工作区」的最小容器。 */
+  /** 同时包含「编辑/重命名工作区」与「删除工作区」的最小容器。 */
   const findWorkspaceMenu = () => {
     for (const menu of Array.from(document.querySelectorAll('[role="menu"]'))) {
       const text = menu.textContent ?? ''
-      if (isDeleteText(text) && /重命名|rename/i.test(text)) return menu
+      if (isDeleteText(text) && GUFA_WORKSPACE_EDIT_TEXT.test(text)) return menu
     }
     for (const element of Array.from(document.body.querySelectorAll('div,ul,section'))) {
       const text = element.textContent ?? ''
-      if (!isDeleteText(text) || !/重命名|rename/i.test(text)) continue
+      if (!isDeleteText(text) || !GUFA_WORKSPACE_EDIT_TEXT.test(text)) continue
       let deeper = false
       for (const child of Array.from(element.children)) {
         const childText = child.textContent ?? ''
-        if (isDeleteText(childText) && /重命名|rename/i.test(childText)) {
+        if (isDeleteText(childText) && GUFA_WORKSPACE_EDIT_TEXT.test(childText)) {
           deeper = true
           break
         }
@@ -72,11 +83,11 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
 
   const injectInto = (menu) => {
     if (menu.querySelector('[data-gufa-workspace-menu]') !== null) return true
-    const renameEl = deepestByText(menu, isRenameText)
+    const editEl = deepestByText(menu, gufaWorkspaceMenuEditText)
     const deleteEl = deepestByText(menu, isDeleteText)
-    if (renameEl === null || deleteEl === null) return false
+    if (editEl === null || deleteEl === null) return false
     /* 两个菜单项的最近公共父节点 = 菜单列表容器 */
-    let list = renameEl.parentElement
+    let list = editEl.parentElement
     while (list !== null && !list.contains(deleteEl)) list = list.parentElement
     if (list === null) return false
     /* 从列表容器向上找一层得到完整的菜单项（含原生图标与内边距），而不是只克隆文字节点 */
@@ -85,12 +96,12 @@ G.installWorkspaceMenuEntry = function installWorkspaceMenuEntry(ctx) {
       while (item.parentElement !== null && item.parentElement !== list) item = item.parentElement
       return item
     }
-    const renameItem = liftToItem(renameEl)
+    const editItem = liftToItem(editEl)
     const deleteItem = liftToItem(deleteEl)
-    const row = renameItem.cloneNode(true)
+    const row = editItem.cloneNode(true)
     row.setAttribute('data-gufa-workspace-menu', '')
     /* 换标签：只替换最深的纯文本元素，保留原生图标 */
-    const label = deepestByText(row, isRenameText)
+    const label = deepestByText(row, gufaWorkspaceMenuEditText)
     if (label !== null && label.children.length === 0) label.textContent = labelOf()
     else row.textContent = labelOf()
     row.addEventListener('click', (event) => {
@@ -370,8 +381,8 @@ G.MoreMenuEntry = function MoreMenuEntry(props) {
 }
 
 const GUFA_PLUGIN = {
-  /* DSH 0.3 起 uiSession.sessionStatus 是独立子服务；未声明这两个依赖时 Cordis 会拒绝读取。 */
-  inject: ['uiSession', 'uiSession.sessionStatus'],
+  /* DSH 0.4 起 Cordis 关联服务键使用冒号；未声明这两个依赖时 Cordis 会拒绝读取。 */
+  inject: ['uiSession', 'uiSession:sessionStatus'],
   apply(ctx) {
     G.ctx = ctx
 

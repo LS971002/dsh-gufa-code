@@ -38,6 +38,7 @@ check('无 import/export（零件共享 factory 作用域）', !/^\s*(?:import|e
 check('xterm.js 走 G.asset', terminalSource.includes("G.asset('xterm/xterm.js')"))
 check('xterm.css 走 G.asset', terminalSource.includes("G.asset('xterm/xterm.css')"))
 check('addon-fit 走 G.asset', terminalSource.includes("G.asset('xterm/addon-fit.js')"))
+check('xterm UMD 加载不删除或覆盖全局 define', !terminalSource.includes('delete g.define') && !terminalSource.includes('g.define ='))
 check('输出走 Host WebSocket', terminalSource.includes('new WebSocket(') && terminalSource.includes('G.wsUrl('))
 check('输入走 HTTP terminal.input', terminalSource.includes("G.api('terminal.input'"))
 check('尺寸走 HTTP terminal.resize', terminalSource.includes("G.api('terminal.resize'"))
@@ -246,6 +247,32 @@ if (loadedModule !== undefined) {
     check('G.TerminalPane 是函数组件', typeof G.TerminalPane === 'function')
     check('GufaTerminalTab / GufaTerminalView 已定义', typeof exposed.GufaTerminalTab === 'function' && typeof exposed.GufaTerminalView === 'function')
     check('G.translate 可用', typeof G.t === 'function' && G.t('terminal.title') !== '')
+
+    /* UMD 在局部作用域里遮蔽 define/module/exports，不能再改动页面的 AMD loader。 */
+    const terminalLoader = G.__terminalLoader
+    check('xterm UMD wrapper exposed', typeof terminalLoader?.wrapUmd === 'function')
+    if (typeof terminalLoader?.wrapUmd === 'function') {
+      const wrapped = terminalLoader.wrapUmd(
+        `(function (root, factory) {
+          if (typeof exports === 'object' && typeof module === 'object') module.exports = factory()
+          else if (typeof define === 'function' && define.amd) define([], factory)
+          else { var api = factory(); for (var key in api) root[key] = api[key] }
+        })(globalThis, function () { return { Terminal: function Terminal() {} } })`,
+        'virtual-xterm.js',
+      )
+      check('xterm UMD wrapper returns script text', typeof wrapped?.scriptText === 'string' && wrapped.scriptText.includes('function Terminal'))
+      const sentinel = function sentinelDefine() {}
+      sentinel.amd = true
+      const context = vm.createContext({ define: sentinel, console })
+      context.window = context
+      try {
+        if (typeof wrapped?.scriptText === 'string') vm.runInContext(wrapped.scriptText, context)
+        check('xterm UMD keeps page AMD define intact', context.define === sentinel)
+        check('xterm UMD attaches Terminal to window', typeof context.Terminal === 'function')
+      } catch (error) {
+        check('xterm UMD executes in sandboxed globals', false, error instanceof Error ? error.stack : String(error))
+      }
+    }
 
     // G.TerminalPane：无项目 / 有项目但 xterm 加载中
     for (const scenario of [

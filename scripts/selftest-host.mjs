@@ -573,6 +573,53 @@ try {
   const wsNone = await wsRouterUnavailable.methods.get('workspaces.list')({})
   check('workspaces.list unavailable fallback', wsNone.available === false && wsNone.workspaces.length === 0)
 
+  console.log('workspaces (DSH 0.4 environment/title API)')
+  {
+    const ws04Router = makeRouter()
+    const ws04Env = {
+      ctx: {
+        get(name) {
+          if (name === 'workspaceRegistry') {
+            return {
+              list: () => [
+                { id: 'ws-04-a', defaultEnvironmentId: 'env-a', title: 'Project 0.4 A', sessionIds: ['s1', 's2', 's3'] },
+                { id: 'ws-04-b', defaultEnvironmentId: 'env-b', title: 'Project 0.4 B', sessionIds: [] },
+              ],
+              environments: {
+                mainDirectory(id) {
+                  if (id === 'env-a') return '/tmp/project04-a'
+                  if (id === 'env-b') return '/tmp/project04-b'
+                  throw new Error(`unknown environment ${id}`)
+                },
+              },
+            }
+          }
+          if (name === 'sessionQuery') {
+            return {
+              listSessions: async () => [],
+              readTitleSnapshots: async () => [
+                { sessionId: 's1', status: 'fulfilled', value: { session: { id: 's1' }, title: { title: 'Grafana 搭建', updatedAt: 100 } } },
+                { sessionId: 's2', status: 'fulfilled', value: { session: { id: 's2' }, title: { title: '新增 RTA', updatedAt: 200 } } },
+                { sessionId: 's3', status: 'fulfilled', value: { session: { id: 's3' } } },
+              ],
+            }
+          }
+          return undefined
+        },
+      },
+      projects: new ProjectRegistry(),
+    }
+    project.register(ws04Router, ws04Env)
+    const list04 = await ws04Router.methods.get('workspaces.list')({})
+    const paths = list04.workspaces.map((item) => item.path).join(',')
+    check('workspaces.list resolves 0.4 environment main directories', paths === '/tmp/project04-a,/tmp/project04-b', paths)
+    const sessions04 = await ws04Router.methods.get('workspaces.sessions')({ path: '/tmp/project04-a' })
+    const titles = sessions04.sessions.map((row) => row.title).sort().join(',')
+    check('workspaces.sessions falls back to 0.4 environment directory', sessions04.workspaceId === 'ws-04-a' && sessions04.path === '/tmp/project04-a', JSON.stringify({ workspaceId: sessions04.workspaceId, path: sessions04.path }))
+    check('workspaces.sessions parses 0.4 title snapshot result array', sessions04.sessions.length === 2 && titles === 'Grafana 搭建,新增 RTA', JSON.stringify(sessions04.sessions))
+    check('workspaces.sessions still hides the blank 0.4 session', sessions04.sessions.every((row) => row.id !== 's3'), JSON.stringify(sessions04.sessions))
+  }
+
   console.log('float 平台分支纯函数')
   const binRoot = '/plugin/desktop/float/bin'
   const macArm = floatPlatform.floatBinaryCandidates('darwin', 'arm64', binRoot)
