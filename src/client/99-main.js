@@ -714,6 +714,16 @@ const GUFA_PLUGIN = {
       console.error('[gufa-code] 安装改动卡片打开器失败', error)
     }
 
+    // 官方会话的“已生成 / 交付文件”卡片：点击后在古法编辑器打开文件标签
+    try {
+      if (typeof G.installPresentedFilesOpen === 'function') {
+        const disposePresentedFiles = G.installPresentedFilesOpen(ctx)
+        if (typeof disposePresentedFiles === 'function') ctx.effect(() => disposePresentedFiles, 'gufa-code: presented files open')
+      }
+    } catch (error) {
+      console.error('[gufa-code] 安装已生成文件打开器失败', error)
+    }
+
     // 样式（随插件 context 卸载自动移除）
     ctx.effect(() => G.injectStyles(), 'gufa-code: styles')
 

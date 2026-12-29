@@ -149,6 +149,42 @@ G.__changedFiles = {
 }
 
 /**
+ * 把会话卡片给出的绝对路径转换到当前项目并批量打开编辑器标签。
+ * 改动卡片与已生成/交付文件卡片共用此入口。
+ * @param {string[]} paths 绝对路径
+ * @param {{ kind?: 'changed' | 'presented' }} [options]
+ * @returns {boolean} 是否发出了打开事件
+ */
+G.openGufaFilesFromAbsolutePaths = function openGufaFilesFromAbsolutePaths(paths, options) {
+  if (!Array.isArray(paths) || paths.length === 0) return false
+  const root = typeof G.projectRoot === 'string' ? G.projectRoot : ''
+  if (root === '') return false
+  const relativePaths = []
+  let skipped = 0
+  for (const path of paths) {
+    const relative = gufaChangedProjectRelativePath(root, path)
+    if (relative === '') {
+      skipped += 1
+      continue
+    }
+    if (!relativePaths.includes(relative)) relativePaths.push(relative)
+  }
+  const label = options !== null && options !== undefined && options.kind === 'presented' ? '已生成文件' : '改动文件'
+  if (relativePaths.length === 0) {
+    G.refToast(`${label}不在当前古法工作区内，无法在编辑器中打开`, 'err')
+    return false
+  }
+  try {
+    G.bus.emit('editor:open-files', { paths: relativePaths, active: relativePaths[0] })
+  } catch {
+    /* 事件失败不影响 DSH 自身功能 */
+    return false
+  }
+  if (skipped > 0) G.refToast(`已打开 ${relativePaths.length} 个${label}，跳过 ${skipped} 个不在当前工作区的文件`, 'err')
+  return true
+}
+
+/**
  * 安装改动卡片点击桥接：仅在古法编程 IDE 模式且卡片位于右侧停靠的官方会话时生效，
  * 不改变经典 DSH 模式与其它面板的默认点击行为。
  * @returns {() => void} 卸载器
@@ -157,30 +193,7 @@ G.installChangedFilesOpen = function installChangedFilesOpen() {
   if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return () => {}
   let disposed = false
 
-  const openPaths = (paths) => {
-    const root = typeof G.projectRoot === 'string' ? G.projectRoot : ''
-    const relativePaths = []
-    let skipped = 0
-    for (const path of paths) {
-      const relative = gufaChangedProjectRelativePath(root, path)
-      if (relative === '') {
-        skipped += 1
-        continue
-      }
-      if (!relativePaths.includes(relative)) relativePaths.push(relative)
-    }
-    if (relativePaths.length === 0) {
-      if (paths.length > 0) G.refToast('改动文件不在当前古法工作区内，无法在编辑器中打开', 'err')
-      return false
-    }
-    try {
-      G.bus.emit('editor:open-files', { paths: relativePaths, active: relativePaths[0] })
-    } catch {
-      /* 事件失败不影响 DSH 自身功能 */
-    }
-    if (skipped > 0) G.refToast(`已打开 ${relativePaths.length} 个改动文件，跳过 ${skipped} 个不在当前工作区的文件`, 'err')
-    return true
-  }
+  const openPaths = (paths) => G.openGufaFilesFromAbsolutePaths(paths, { kind: 'changed' })
 
   const onClick = (event) => {
     if (disposed || event.defaultPrevented) return

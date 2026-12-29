@@ -16,7 +16,7 @@ const GUFA_NS = 'gufa-code'
 const G = {}
 G.NS = GUFA_NS
 /** 客户端构建标记（排查页面是否加载了新代码时看标题栏） */
-G.BUILD = '1.3.244'
+G.BUILD = '1.3.245'
 G.PANEL_ID = 'gufa-code'
 /** 从哪个工作区点进来的（工作区菜单/节点按钮写入，App 启动时消费）。 */
 G.pendingEntryWorkspace = null
@@ -340,6 +340,7 @@ const DICT_ZH = {
   'editor.noFileHint': '左侧资源管理器中打开文件，或按「新建文件」',
   'editor.saveConflict': '文件已在磁盘上被修改，请重新打开后再保存',
   'editor.binary': '二进制文件，无法以文本编辑',
+  'editor.unsupported': '不支持打开此格式',
   'editor.tooLarge': '文件过大，无法打开',
   'editor.loading': '加载编辑器…',
   'editor.save': '保存',
@@ -609,6 +610,7 @@ const DICT_EN = {
   'editor.noFileHint': 'Pick a file in the explorer on the left, or press “New file”',
   'editor.saveConflict': 'File changed on disk; reopen before saving',
   'editor.binary': 'Binary file cannot be edited as text',
+  'editor.unsupported': 'This format is not supported',
   'editor.tooLarge': 'File too large to open',
   'editor.loading': 'Loading editor…',
   'editor.save': 'Save',
@@ -4919,7 +4921,7 @@ const GUFA_LINT_ENABLED = true
     if (activeTab === null) {
       emptyState = h(G.Empty, { icon: 'seal', title: G.t('editor.noFile'), hint: G.t('editor.noFileHint') })
     } else if (activeTab.binary === true) {
-      emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.binary') })
+      emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.unsupported'), hint: G.t('editor.binary') })
     } else if (activeTab.tooLarge === true) {
       emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.tooLarge') })
     }
@@ -11476,6 +11478,42 @@ G.__changedFiles = {
 }
 
 /**
+ * 把会话卡片给出的绝对路径转换到当前项目并批量打开编辑器标签。
+ * 改动卡片与已生成/交付文件卡片共用此入口。
+ * @param {string[]} paths 绝对路径
+ * @param {{ kind?: 'changed' | 'presented' }} [options]
+ * @returns {boolean} 是否发出了打开事件
+ */
+G.openGufaFilesFromAbsolutePaths = function openGufaFilesFromAbsolutePaths(paths, options) {
+  if (!Array.isArray(paths) || paths.length === 0) return false
+  const root = typeof G.projectRoot === 'string' ? G.projectRoot : ''
+  if (root === '') return false
+  const relativePaths = []
+  let skipped = 0
+  for (const path of paths) {
+    const relative = gufaChangedProjectRelativePath(root, path)
+    if (relative === '') {
+      skipped += 1
+      continue
+    }
+    if (!relativePaths.includes(relative)) relativePaths.push(relative)
+  }
+  const label = options !== null && options !== undefined && options.kind === 'presented' ? '已生成文件' : '改动文件'
+  if (relativePaths.length === 0) {
+    G.refToast(`${label}不在当前古法工作区内，无法在编辑器中打开`, 'err')
+    return false
+  }
+  try {
+    G.bus.emit('editor:open-files', { paths: relativePaths, active: relativePaths[0] })
+  } catch {
+    /* 事件失败不影响 DSH 自身功能 */
+    return false
+  }
+  if (skipped > 0) G.refToast(`已打开 ${relativePaths.length} 个${label}，跳过 ${skipped} 个不在当前工作区的文件`, 'err')
+  return true
+}
+
+/**
  * 安装改动卡片点击桥接：仅在古法编程 IDE 模式且卡片位于右侧停靠的官方会话时生效，
  * 不改变经典 DSH 模式与其它面板的默认点击行为。
  * @returns {() => void} 卸载器
@@ -11484,30 +11522,7 @@ G.installChangedFilesOpen = function installChangedFilesOpen() {
   if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return () => {}
   let disposed = false
 
-  const openPaths = (paths) => {
-    const root = typeof G.projectRoot === 'string' ? G.projectRoot : ''
-    const relativePaths = []
-    let skipped = 0
-    for (const path of paths) {
-      const relative = gufaChangedProjectRelativePath(root, path)
-      if (relative === '') {
-        skipped += 1
-        continue
-      }
-      if (!relativePaths.includes(relative)) relativePaths.push(relative)
-    }
-    if (relativePaths.length === 0) {
-      if (paths.length > 0) G.refToast('改动文件不在当前古法工作区内，无法在编辑器中打开', 'err')
-      return false
-    }
-    try {
-      G.bus.emit('editor:open-files', { paths: relativePaths, active: relativePaths[0] })
-    } catch {
-      /* 事件失败不影响 DSH 自身功能 */
-    }
-    if (skipped > 0) G.refToast(`已打开 ${relativePaths.length} 个改动文件，跳过 ${skipped} 个不在当前工作区的文件`, 'err')
-    return true
-  }
+  const openPaths = (paths) => G.openGufaFilesFromAbsolutePaths(paths, { kind: 'changed' })
 
   const onClick = (event) => {
     if (disposed || event.defaultPrevented) return
@@ -11546,6 +11561,102 @@ G.installChangedFilesOpen = function installChangedFilesOpen() {
       } else {
         openPaths(gufaChangedCollectPaths(card))
       }
+    } catch {
+      /* 官方卡片结构变化时不影响 DSH 自身功能 */
+    }
+  }
+
+  document.addEventListener('click', onClick, true)
+  return () => {
+    disposed = true
+    document.removeEventListener('click', onClick, true)
+  }
+}
+
+
+/* ─────────────────────── 58d-presented-files.js ─────────────────────── */
+/**
+ * 58d-presented-files：把 DSH 右侧会话里的已生成/交付文件卡片接入古法编辑器。
+ *
+ * DSH 0.4 的 PresentedFileCard（[data-presented-file]）：
+ * - 整张卡片上覆盖一个直接子按钮，它的 title 是 resolveWorkspacePath(cwd, file.path)
+ *   得到的绝对路径，点击原本会打开 DSH 侧边栏预览；
+ * - 卡片右侧的操作按钮嵌在 .actions 容器里，是独立按钮，不应被接管；
+ * - 交付文件超过 4 个时的“全部 N 个文件”折叠按钮也不属于单张文件卡。
+ *
+ * 因此在古法编程右侧停靠的会话里，点击文件卡片主按钮会在中间编辑器打开对应标签；
+ * 二进制等文本编辑器无法展示的格式仍会创建标签，并在编辑区内提示不支持打开此格式。
+ */
+const GUFA_PRESENTED_FILE_CARD = '[data-presented-file]'
+const GUFA_PRESENTED_FILES_DOCK = '[data-gufa-dock]'
+
+/** 只有卡片直接子按钮才是整卡预览按钮；操作菜单按钮是它的兄弟节点。 */
+function gufaPresentedIsPreviewButton(card, button) {
+  return card !== null && card !== undefined
+    && button !== null && button !== undefined
+    && button.parentElement === card
+}
+
+/** 读取预览按钮 title 里的绝对路径（DSH 用 title 提供完整文件地址）。 */
+function gufaPresentedPreviewPath(card, button) {
+  if (!gufaPresentedIsPreviewButton(card, button) || typeof button.getAttribute !== 'function') return ''
+  return String(button.getAttribute('title') ?? '').trim()
+}
+
+/** 读取一张已生成文件卡片的路径；结构不匹配时返回空串。 */
+function gufaPresentedCardPath(card) {
+  if (card === null || card === undefined || typeof card.querySelectorAll !== 'function') return ''
+  for (const button of Array.from(card.querySelectorAll('button'))) {
+    if (gufaPresentedIsPreviewButton(card, button)) return gufaPresentedPreviewPath(card, button)
+  }
+  return ''
+}
+
+/** 收集容器内所有已生成文件卡片的绝对路径（测试与诊断用）。 */
+function gufaPresentedCollectPaths(root) {
+  if (root === null || root === undefined || typeof root.querySelectorAll !== 'function') return []
+  const result = []
+  for (const card of Array.from(root.querySelectorAll(GUFA_PRESENTED_FILE_CARD))) {
+    const path = gufaPresentedCardPath(card)
+    if (path !== '' && !result.includes(path)) result.push(path)
+  }
+  return result
+}
+
+G.__presentedFiles = {
+  previewPath: gufaPresentedPreviewPath,
+  cardPath: gufaPresentedCardPath,
+  collectPaths: gufaPresentedCollectPaths,
+}
+
+/**
+ * 安装已生成/交付文件卡片点击桥接：仅在古法编程 IDE 模式且卡片位于右侧停靠的官方会话时生效。
+ * @returns {() => void} 卸载器
+ */
+G.installPresentedFilesOpen = function installPresentedFilesOpen() {
+  if (typeof document === 'undefined' || typeof document.addEventListener !== 'function') return () => {}
+  let disposed = false
+
+  const onClick = (event) => {
+    if (disposed || event.defaultPrevented) return
+    try {
+      if (G.mode === undefined || G.mode === null || typeof G.mode.get !== 'function' || G.mode.get() !== true) return
+      const target = event.target
+      if (!(target instanceof Element)) return
+      const button = target.closest('button')
+      if (button === null) return
+      const card = button.closest(GUFA_PRESENTED_FILE_CARD)
+      if (card === null || card.closest(GUFA_PRESENTED_FILES_DOCK) === null) return
+      if (!gufaPresentedIsPreviewButton(card, button)) return
+      const absolute = gufaPresentedPreviewPath(card, button)
+      if (absolute === '') return
+      if (typeof G.openGufaFilesFromAbsolutePaths !== 'function') return
+      const root = typeof G.projectRoot === 'string' ? G.projectRoot : ''
+      if (root === '') return
+
+      event.preventDefault()
+      event.stopPropagation()
+      G.openGufaFilesFromAbsolutePaths([absolute], { kind: 'presented' })
     } catch {
       /* 官方卡片结构变化时不影响 DSH 自身功能 */
     }
@@ -13988,6 +14099,7 @@ G.GufaApp = function GufaApp(props) {
   const [tabMenu, setTabMenu] = useState(null)
   const [tabDropTarget, setTabDropTarget] = useState(null)
   const tabDragPathRef = useRef(null)
+  const tabMiddleCloseRef = useRef(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [definitionPicker, setDefinitionPicker] = useState(null)
   const [trashUndo, setTrashUndo] = useState([])
@@ -16572,7 +16684,38 @@ G.GufaApp = function GufaApp(props) {
                   event.stopPropagation()
                   setTabMenu({ x: event.clientX, y: event.clientY, path: tab.path })
                 },
-                onAuxClick: (event) => { if (event.button === 1) closeTabWithConfirm(tab.path) },
+                /* 中键关闭：mousedown 阻止浏览器自动滚动并记录按下；mouseup 后由 auxclick 立即关闭，
+                   若所在环境不派发 auxclick，则由下一拍定时器兜底关闭，避免依赖单一事件。 */
+                onMouseDown: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending !== null && pending.timer !== null) window.clearTimeout(pending.timer)
+                  tabMiddleCloseRef.current = { path: tab.path, timer: null }
+                },
+                onMouseUp: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending === null || pending.path !== tab.path) return
+                  if (pending.timer !== null) window.clearTimeout(pending.timer)
+                  pending.timer = window.setTimeout(() => {
+                    if (tabMiddleCloseRef.current !== pending) return
+                    tabMiddleCloseRef.current = null
+                    closeTabWithConfirm(tab.path)
+                  }, 80)
+                },
+                onAuxClick: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending !== null && pending.timer !== null) window.clearTimeout(pending.timer)
+                  tabMiddleCloseRef.current = null
+                  closeTabWithConfirm(tab.path)
+                },
                 onDragStart: (event) => {
                   tabDragPathRef.current = tab.path
                   setTabDropTarget(null)
@@ -18476,6 +18619,16 @@ const GUFA_PLUGIN = {
       }
     } catch (error) {
       console.error('[gufa-code] 安装改动卡片打开器失败', error)
+    }
+
+    // 官方会话的“已生成 / 交付文件”卡片：点击后在古法编辑器打开文件标签
+    try {
+      if (typeof G.installPresentedFilesOpen === 'function') {
+        const disposePresentedFiles = G.installPresentedFilesOpen(ctx)
+        if (typeof disposePresentedFiles === 'function') ctx.effect(() => disposePresentedFiles, 'gufa-code: presented files open')
+      }
+    } catch (error) {
+      console.error('[gufa-code] 安装已生成文件打开器失败', error)
     }
 
     // 样式（随插件 context 卸载自动移除）

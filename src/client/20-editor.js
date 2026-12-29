@@ -2178,7 +2178,7 @@ const GUFA_LINT_ENABLED = true
     if (activeTab === null) {
       emptyState = h(G.Empty, { icon: 'seal', title: G.t('editor.noFile'), hint: G.t('editor.noFileHint') })
     } else if (activeTab.binary === true) {
-      emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.binary') })
+      emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.unsupported'), hint: G.t('editor.binary') })
     } else if (activeTab.tooLarge === true) {
       emptyState = h(G.Empty, { icon: 'file', title: G.t('editor.tooLarge') })
     }

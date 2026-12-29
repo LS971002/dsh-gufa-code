@@ -312,7 +312,7 @@ test('无打开文件时渲染 Empty（noFile），不渲染 textarea', () => {
   assert.equal(pane[0].props.style.inset, 0)
 })
 
-test('二进制文件渲染 Empty（binary）', () => {
+test('二进制文件渲染 Empty（unsupported，并保留二进制说明）', () => {
   const tree = renderPane({
     ...baseProps,
     tabs: [{ path: 'a.png', content: '', language: 'plaintext', binary: true }],
@@ -320,7 +320,9 @@ test('二进制文件渲染 Empty（binary）', () => {
   })
   const empties = findAll(tree, (element) => element.type === G.Empty)
   assert.equal(empties.length, 1)
-  assert.equal(empties[0].props.title, G.t('editor.binary'))
+  assert.equal(empties[0].props.title, G.t('editor.unsupported'))
+  assert.equal(empties[0].props.hint, G.t('editor.binary'))
+  assert.equal(G.t('editor.unsupported'), '不支持打开此格式')
 })
 
 test('超大文件渲染 Empty（tooLarge）', () => {

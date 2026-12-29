@@ -433,6 +433,7 @@ G.GufaApp = function GufaApp(props) {
   const [tabMenu, setTabMenu] = useState(null)
   const [tabDropTarget, setTabDropTarget] = useState(null)
   const tabDragPathRef = useRef(null)
+  const tabMiddleCloseRef = useRef(null)
   const [shortcutsOpen, setShortcutsOpen] = useState(false)
   const [definitionPicker, setDefinitionPicker] = useState(null)
   const [trashUndo, setTrashUndo] = useState([])
@@ -3017,7 +3018,38 @@ G.GufaApp = function GufaApp(props) {
                   event.stopPropagation()
                   setTabMenu({ x: event.clientX, y: event.clientY, path: tab.path })
                 },
-                onAuxClick: (event) => { if (event.button === 1) closeTabWithConfirm(tab.path) },
+                /* 中键关闭：mousedown 阻止浏览器自动滚动并记录按下；mouseup 后由 auxclick 立即关闭，
+                   若所在环境不派发 auxclick，则由下一拍定时器兜底关闭，避免依赖单一事件。 */
+                onMouseDown: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending !== null && pending.timer !== null) window.clearTimeout(pending.timer)
+                  tabMiddleCloseRef.current = { path: tab.path, timer: null }
+                },
+                onMouseUp: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending === null || pending.path !== tab.path) return
+                  if (pending.timer !== null) window.clearTimeout(pending.timer)
+                  pending.timer = window.setTimeout(() => {
+                    if (tabMiddleCloseRef.current !== pending) return
+                    tabMiddleCloseRef.current = null
+                    closeTabWithConfirm(tab.path)
+                  }, 80)
+                },
+                onAuxClick: (event) => {
+                  if (event.button !== 1) return
+                  event.preventDefault()
+                  event.stopPropagation()
+                  const pending = tabMiddleCloseRef.current
+                  if (pending !== null && pending.timer !== null) window.clearTimeout(pending.timer)
+                  tabMiddleCloseRef.current = null
+                  closeTabWithConfirm(tab.path)
+                },
                 onDragStart: (event) => {
                   tabDragPathRef.current = tab.path
                   setTabDropTarget(null)

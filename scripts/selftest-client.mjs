@@ -271,14 +271,53 @@ check('GufaApp is a component function', typeof mainPanel.component === 'functio
   }
 }
 
+/* 右侧会话的“已生成 / 交付文件”卡片：读取主按钮 title 的绝对路径并忽略操作按钮。 */
+{
+  const presented = G.__presentedFiles
+  check('presented-files helpers exposed', typeof presented?.previewPath === 'function' && typeof presented?.cardPath === 'function' && typeof presented?.collectPaths === 'function')
+  if (typeof presented?.previewPath === 'function') {
+    const actions = { id: 'actions' }
+    const preview = {
+      parentElement: null,
+      getAttribute: (name) => (name === 'title' ? 'C:\\Work\\Project\\dist\\guide.md' : null),
+    }
+    const action = {
+      parentElement: actions,
+      getAttribute: (name) => (name === 'title' ? '在文件夹中显示' : null),
+    }
+    const emptyPreview = { parentElement: null, getAttribute: () => '' }
+    const card = {
+      querySelectorAll: (selector) => (selector === 'button' ? [preview, action] : []),
+    }
+    preview.parentElement = card
+    emptyPreview.parentElement = card
+    check('presented-files reads primary preview button path', presented.previewPath(card, preview) === 'C:\\Work\\Project\\dist\\guide.md')
+    check('presented-files ignores card action buttons', presented.previewPath(card, action) === '')
+    check('presented-files rejects blank title', presented.previewPath(card, emptyPreview) === '')
+    if (typeof presented.cardPath === 'function') {
+      check('presented-files cardPath finds the direct preview button', presented.cardPath(card) === 'C:\\Work\\Project\\dist\\guide.md' && presented.cardPath(null) === '')
+    }
+    if (typeof presented.collectPaths === 'function') {
+      const root = { querySelectorAll: (selector) => (selector === '[data-presented-file]' ? [card, card] : []) }
+      check('presented-files collects card paths in order and dedupes', JSON.stringify(presented.collectPaths(root)) === JSON.stringify(['C:\\Work\\Project\\dist\\guide.md']))
+    }
+  }
+  const dictionaries = localeRegistrations.find((item) => item.ns === G.NS)?.dicts
+  check('unsupported editor copy matches requested Chinese text', dictionaries?.zh?.['editor.unsupported'] === '不支持打开此格式')
+}
+
 const sourceExplorer = readFileSync(join(root, 'src', 'client', '50-panels.js'), 'utf8')
 const sourceApp = readFileSync(join(root, 'src', 'client', '90-app.js'), 'utf8')
 const sourceDragRef = readFileSync(join(root, 'src', 'client', '58b-drag-ref.js'), 'utf8')
+const sourceMain = readFileSync(join(root, 'src', 'client', '99-main.js'), 'utf8')
 check('Explorer drag payload includes entry kinds', sourceExplorer.includes('entries: dragEntries'))
 check('Explorer Delete key uses multi-selection helper', sourceExplorer.includes('gufaExplorerDeleteTargets(selected, multi)') && !sourceExplorer.includes('props.onDelete?.(selected.path)'))
 check('editor area wires Explorer file drop', sourceApp.includes('GUFA_EXPLORER_MOVE_TYPE') && sourceApp.includes('onDrop'))
 check('editor tabs are draggable', sourceApp.includes('GUFA_TAB_DRAG_TYPE') && sourceApp.includes('draggable: true'))
 check('drag-ref bridge yields editor drops to editor handler', sourceDragRef.includes('closest(".gufa-editor-area")'))
+check('editor tabs wire middle-click mousedown/mouseup fallback and auxclick', sourceApp.includes('tabMiddleCloseRef') && sourceApp.includes('onMouseDown: (event) => {') && sourceApp.includes('onMouseUp: (event) => {') && sourceApp.includes('onAuxClick: (event) => {'))
+check('presented-files installer is registered', typeof G.installPresentedFilesOpen === 'function' && sourceMain.includes('installPresentedFilesOpen'))
+check('absolute-path file open bridge is exposed', typeof G.openGufaFilesFromAbsolutePaths === 'function')
 
 if (G !== undefined) {
   /* F2 重命名：直接调用资源管理器根节点键盘处理，验证选中文件与 Enter 兼容。 */
