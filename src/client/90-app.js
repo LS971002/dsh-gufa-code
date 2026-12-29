@@ -802,6 +802,89 @@ G.GufaApp = function GufaApp(props) {
     }
   }, [project, tabs])
 
+  /**
+   * 批量打开文件标签：保留已打开标签，只追加当前不存在的文件，最后只切换一次活动标签。
+   * 已打开且未修改的文件会刷新磁盘内容；未保存修改不会被覆盖。
+   * @param {string[]} rawPaths 项目相对路径
+   * @param {{ active?: string }} [options]
+   * @returns {Promise<{ opened: number, failed: number }>}
+   */
+  const openFiles = useCallback(async (rawPaths, options) => {
+    if (project === null || !Array.isArray(rawPaths)) return { opened: 0, failed: 0 }
+    flushBuffersRef.current?.()
+    const paths = []
+    const seen = new Set()
+    for (const rawPath of rawPaths) {
+      if (typeof rawPath !== 'string') continue
+      const path = gufaNormalizeProjectPath(rawPath)
+      if (path === '' || seen.has(path)) continue
+      seen.add(path)
+      paths.push(path)
+    }
+    if (paths.length === 0) return { opened: 0, failed: 0 }
+
+    const existingByPath = new Map()
+    for (const tab of tabsRef.current ?? []) {
+      if (tab === null || tab === undefined || typeof tab.path !== 'string') continue
+      existingByPath.set(gufaNormalizeProjectPath(tab.path), tab)
+    }
+    const additions = []
+    const refreshedPaths = []
+    const openedPaths = []
+    let failed = 0
+    for (const path of paths) {
+      if (existingByPath.has(path)) {
+        refreshedPaths.push(path)
+        openedPaths.push(path)
+        continue
+      }
+      try {
+        const doc = await G.api('fs.read', { root: project.root, path })
+        const docPath = gufaNormalizeProjectPath(doc.path ?? path)
+        if (docPath === '') {
+          failed += 1
+          continue
+        }
+        if (existingByPath.has(docPath)) {
+          refreshedPaths.push(docPath)
+          openedPaths.push(docPath)
+          continue
+        }
+        existingByPath.set(docPath, doc)
+        additions.push({ ...doc, savedContent: doc.content, dirty: false, savedRevision: doc.revision })
+        openedPaths.push(docPath)
+      } catch {
+        failed += 1
+      }
+    }
+    if (refreshedPaths.length > 0) {
+      await Promise.all(refreshedPaths.map(async (path) => {
+        try {
+          await reloadTabFromDiskRef.current?.(path)
+        } catch {
+          /* 刷新失败保留已打开内容 */
+        }
+      }))
+    }
+    if (additions.length > 0) {
+      setTabs((current) => {
+        const known = new Set(current.map((tab) => (
+          tab !== null && tab !== undefined && typeof tab.path === 'string' ? gufaNormalizeProjectPath(tab.path) : ''
+        )))
+        const next = [...current, ...additions.filter((tab) => !known.has(tab.path))]
+        tabsRef.current = next
+        return next
+      })
+    }
+    const requestedActive = typeof options?.active === 'string' ? gufaNormalizeProjectPath(options.active) : ''
+    const active = requestedActive !== '' && openedPaths.includes(requestedActive)
+      ? requestedActive
+      : (openedPaths[0] ?? null)
+    if (active !== null) setActivePath(active)
+    if (failed > 0) setBanner(`已打开 ${openedPaths.length} 个文件，${failed} 个文件读取失败或已不存在`)
+    return { opened: openedPaths.length, failed }
+  }, [project])
+
   /** 双击标签/文件：把预览标签固定成普通标签。 */
   const pinTab = useCallback((rawPath) => {
     const path = gufaNormalizeProjectPath(rawPath)
@@ -926,11 +1009,16 @@ G.GufaApp = function GufaApp(props) {
         y: Number.isFinite(Number(detail.y)) ? Number(detail.y) : 200,
       })
     })
+    const offOpenFiles = G.bus.on('editor:open-files', (detail) => {
+      if (detail === null || detail === undefined || !Array.isArray(detail.paths)) return
+      void openFiles(detail.paths, { active: detail.active })
+    })
     return () => {
       offOpen?.()
       offPick?.()
+      offOpenFiles?.()
     }
-  }, [openFileAt])
+  }, [openFileAt, openFiles])
 
   /* 原子恢复标签集合：按快照顺序、去重、最后激活指定文件（避免 openFile 并发产生重复标签） */
   const applyTabs = useCallback(async (paths, active) => {

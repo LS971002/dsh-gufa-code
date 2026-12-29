@@ -704,6 +704,16 @@ const GUFA_PLUGIN = {
       console.error('[gufa-code] 安装引用桥失败', error)
     }
 
+    // 官方会话的“已编辑 / 查看改动”卡片：点击后在古法编辑器打开文件标签（支持多文件）
+    try {
+      if (typeof G.installChangedFilesOpen === 'function') {
+        const disposeChangedFiles = G.installChangedFilesOpen(ctx)
+        if (typeof disposeChangedFiles === 'function') ctx.effect(() => disposeChangedFiles, 'gufa-code: changed files open')
+      }
+    } catch (error) {
+      console.error('[gufa-code] 安装改动卡片打开器失败', error)
+    }
+
     // 样式（随插件 context 卸载自动移除）
     ctx.effect(() => G.injectStyles(), 'gufa-code: styles')
 

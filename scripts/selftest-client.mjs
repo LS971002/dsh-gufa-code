@@ -212,6 +212,65 @@ check('GufaApp is a component function', typeof mainPanel.component === 'functio
   }
 }
 
+/* 右侧会话的“已编辑”卡片：点击后在古法编辑器中打开项目相对路径（支持多文件）。 */
+{
+  const changedFiles = G.__changedFiles
+  check('changed-files helpers exposed', typeof changedFiles?.projectRelativePath === 'function' && typeof changedFiles?.collectPaths === 'function')
+  if (typeof changedFiles?.projectRelativePath === 'function') {
+    const relative = changedFiles.projectRelativePath
+    check('changed-files maps Windows path into project', relative('C:\\Work\\Project', 'C:\\Work\\Project\\src\\a.py') === 'src/a.py')
+    check('changed-files compares Windows drive paths case-insensitively', relative('c:\\work\\project', 'C:/Work/Project/src/a.py') === 'src/a.py')
+    check('changed-files maps POSIX path into project', relative('/home/user/project', '/home/user/project/src/b.ts') === 'src/b.ts')
+    check('changed-files rejects path outside project', relative('C:\\Work\\Project', 'C:\\Work\\Other\\a.py') === '' && relative('/home/user/project', '/home/user/other/a.ts') === '')
+    check('changed-files resolves dot segments without escaping project', relative('C:\\Work\\Project', 'C:\\Work\\Project\\src\\..\\src\\a.py') === 'src/a.py' && relative('C:\\Work\\Project', 'C:\\Work\\Project\\..\\secret.txt') === '')
+  }
+  if (typeof changedFiles?.collectPaths === 'function') {
+    const hiddenById = new Map([
+      ['p1', { textContent: 'C:\\Work\\Project\\src\\a.py' }],
+      ['p2', { textContent: 'C:\\Work\\Project\\src\\b.py' }],
+      ['missing', null],
+    ])
+    const buttons = [
+      { getAttribute: (name) => (name === 'aria-describedby' ? 'p1' : null) },
+      { getAttribute: (name) => (name === 'aria-describedby' ? 'p2' : null) },
+      { getAttribute: () => 'missing' },
+      { getAttribute: () => null },
+      { getAttribute: (name) => (name === 'aria-describedby' ? 'p1' : null) },
+    ]
+    const card = {
+      ownerDocument: { getElementById: (id) => hiddenById.get(id) ?? null },
+      querySelectorAll: (selector) => (selector === 'button[aria-describedby]' ? buttons : []),
+    }
+    const paths = changedFiles.collectPaths(card)
+    check('changed-files collects described paths in order and dedupes', JSON.stringify(paths) === JSON.stringify(['C:\\Work\\Project\\src\\a.py', 'C:\\Work\\Project\\src\\b.py']), JSON.stringify(paths))
+  }
+  if (typeof changedFiles?.collectAllPaths === 'function') {
+    let expanded = false
+    const hiddenById = new Map()
+    const buttons = []
+    for (let index = 0; index < 6; index += 1) {
+      const id = `hidden-${index}`
+      hiddenById.set(id, { textContent: `C:\\Work\\Project\\src\\file-${index}.py` })
+      buttons.push({ getAttribute: (name) => (name === 'aria-describedby' ? id : null) })
+    }
+    const toggle = {
+      isConnected: true,
+      getAttribute: (name) => (name === 'aria-expanded' ? (expanded ? 'true' : 'false') : null),
+      click() { expanded = !expanded },
+    }
+    const card = {
+      ownerDocument: { getElementById: (id) => hiddenById.get(id) ?? null },
+      querySelectorAll: (selector) => (selector === 'button[aria-describedby]' ? buttons.slice(0, expanded ? 6 : 4) : []),
+      querySelector: (selector) => (selector === 'button[aria-expanded]' ? toggle : null),
+    }
+    const paths = await changedFiles.collectAllPaths(card)
+    check('changed-files expands folded card and restores folded state', paths.length === 6 && expanded === false, JSON.stringify({ count: paths.length, expanded }))
+    expanded = true
+    const alreadyExpandedPaths = await changedFiles.collectAllPaths(card)
+    check('changed-files keeps an already-expanded card expanded', alreadyExpandedPaths.length === 6 && expanded === true, JSON.stringify({ count: alreadyExpandedPaths.length, expanded }))
+  }
+}
+
 const sourceExplorer = readFileSync(join(root, 'src', 'client', '50-panels.js'), 'utf8')
 const sourceApp = readFileSync(join(root, 'src', 'client', '90-app.js'), 'utf8')
 const sourceDragRef = readFileSync(join(root, 'src', 'client', '58b-drag-ref.js'), 'utf8')
